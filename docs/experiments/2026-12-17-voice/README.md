@@ -3,6 +3,48 @@
 **Thinking Rocks / Ulu Lab — 17 December 2026**  
 Working reference: Ulu 0.6.10. This closes the latency optimization phase before testing a different language model.
 
+## Experiment 01: Overview
+
+### Purpose
+- Native Swift macOS companion for Thinking Rocks, integrating local dialogue, voice and animated character states.
+- Test response speed, sentence scheduling, audio continuity and the quality of research dialogue.
+
+### Hardware and models
+
+| Component | Technology |
+|---|---|
+| Computer | MacBook Pro, Intel i9 (8-core), 64 GB RAM, AMD GPU |
+| App | Native macOS / Swift, pre-rendered animation states |
+| Final dialogue model | Qwen3-VL-4B-Instruct, local llama.cpp / llama-server |
+| Earlier compute tests | Qwen2.5-7B and other Qwen variants, CPU / Vulkan |
+| Speech recognition | Whisper base.en |
+| Voice synthesis | Kokoro ONNX, Michael and Bella (Bella in final tests) |
+| Animation generation | Alibaba / ModelScope, reported; exact model unverified |
+
+### Character
+- Ulu is a curious, playful amethyst companion in the Thinking Rocks lab, exploring geology, computation, cosmology and mythology.
+- Intended voice: analytical, accessible, scientifically grounded and concise; avoid repetitive disclaimers. This summarizes design intent, not the verbatim system prompt.
+
+### Problems and applied interventions
+
+| Problem | Applied solution |
+|---|---|
+| Slow inference | GPU acceleration and smaller models tested |
+| Delay before speech / long replies | Streaming text, concise mode, overlapping TTS |
+| Mid-answer gaps / awkward phrasing | Complete sentences, adaptive audio queue |
+| Repeated voice synthesis | Short-phrase audio cache |
+| Generic / rigid dialogue | Character prompt, shorter thematic contexts |
+| Cosmology misrouted to materials | Separate cosmology context (not yet retested) |
+
+### Unresolved flaws
+- Repeated identity statements, defensive consciousness disclaimers, generic answers, rigid philosophical judgments and one runaway repetition loop.
+- Variable startup delay, speech recognition errors and unverified animation / lip-sync quality.
+
+### Results and next steps
+- 35 observed turns; final mean onset 5.78 s; average longest gap 0.01 s (98.9% lower than batch D).
+- Earlier reported compute: 8.14 CPU vs approximately 39 real-chat Vulkan tok/s; not controlled.
+- Freeze 0.6.10; compare language models, rewrite rigid persona guidance, improve research grounding and optimize ASR/TTS while preserving sentence-based speech.
+
 ## Results
 
 35 distinct screenshot observations, manually transcribed; [raw measurements (CSV)](measurements.csv). The first four batches (A–D) are ordered by screenshot submission, not verified software versions. Only the final two (E–F) display their build labels.
