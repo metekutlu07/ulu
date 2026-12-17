@@ -64,9 +64,58 @@ This experiment tested an integrated architecture rather than distinct language 
 - The cosmology response dismissed a historical hypothesis too categorically and incorrectly triggered Materials context. 0.6.10 introduces separate cosmology context; its effect on intellectual nuance was not retested in the screenshots.
 - Character identity and scientific grounding remain important, but the voice architecture should not be repeatedly modified to compensate for language-model defects.
 
-## Next model experiment
+## Diagnostic: where the remaining latency comes from
 
-Freeze 0.6.10 as the working reference, not a fully validated production release. Compare candidate language models using the same Whisper, Kokoro, voice, adaptive scheduler, video settings, prompt template, hardware and recording method. Repeat greetings, identity, location, astrolabe, photolithography, cosmology, ambiguous questions, follow-ups and long answers. Capture cold and warm runs separately; log model version, quantization and context length. Report median and p90 latency, underruns, repetition and transcription errors, and separately score factual accuracy, relevance, nuance, persona consistency and audible naturalness. Change one component at a time.
+For 0.6.10 (n=7), mean onset is **5.78 s**, median 5.85 s, p90 7.65 s (small-sample interpolation); three of seven turns exceed 6 s. The following mean stage costs nearly sum to observed onset.
+
+| Stage | Current mean | Proposed engineering budget |
+|---|---:|---:|
+| Whisper transcription | 1.50 s | 0.90 s |
+| Qwen first token | 1.06 s | 0.50 s |
+| First sentence generation | 1.22 s | 0.75 s |
+| Kokoro first synthesis | 1.73 s | 1.00 s |
+| Adaptive startup buffer | 0.23 s | 0.30 s |
+| Sum | 5.74 s | 3.45 s |
+
+The difference between stage sum and observed total reflects rounding and other overhead. These targets are planning budgets, not measured gains. ASR and synthesis account for roughly 56% of current onset; the buffer is only 4%. Do not remove the buffer to optimize latency. The model's first-token median is 0.41 s but its mean is 1.06 s and its max is 2.66 s; investigate warm-up, context, routing, and device contention rather than assuming a cause. The longer opening sentence can preserve continuity but also delays synthesis.
+
+### Continuity, explicit pass rate
+
+| Batch | Turns with longest gap <=0.30 s |
+|---|---:|
+| A | 3/4 (75%) |
+| B | 5/5 (100%) |
+| C | 3/6 (50%) |
+| D | 3/7 (43%) |
+| E | 6/6 (100%) |
+| F | 6/6 (100%, excludes unfinished F6) |
+
+Mean longest gap decreased from 0.95 s in D to 0.01 s in E/F (about 99% lower, observationally). Batch B also had smooth measured gaps. This is not average gap length across all clips or a true continuity percentage; only the maximum gap per turn is known. Log every underrun start/end, total underrun duration, count per minute and playback-window duration. Compute interruption burden as total unintended gap time divided by playback window; distinguish natural punctuation pauses from queue starvation. Record audio real-time factor (synthesis duration / rendered audio duration) and model decode tokens/s.
+
+### Separate historical computation benchmark
+
+Earlier project notes report 8.14 tokens/s on the 7B CPU baseline, 40–55 tokens/s in Vulkan synthetic benchmarks, and around 39 tokens/s in real chat on the Intel/AMD Mac. These reported figures do not originate from the 35 timing panels, and configurations and raw logs are incomplete. They cannot establish a controlled speedup or the throughput of the final 4B model. Measure throughput independently from end-to-end voice latency.
+
+## Prioritized development roadmap
+
+| Priority | What to change | Acceptance target (proposed) |
+|---|---|---|
+| P0 Repetition | Replay the correctly typed birth question to isolate ASR, then add a conservative repeated-sentence / n-gram detector, separate short and research token limits, stop upstream generation and cancel pending duplicate clips safely. Log triggers and test legitimate repetition. | Zero runaway loops in stress set, no truncated valid answers. |
+| P1 Model | Freeze voice stack and persona. Compare previously tested Qwen2.5-7B-Instruct (verify exact build/quantization) and a different compatible model family vs Qwen3-VL-4B-Instruct. Use identical typed prompts; log TTFT, decode rate, context, accuracy and repetition. Vision tests separate. | Median TTFT <=0.5 s, p90 <=1.0 s; no quality regression. |
+| P2 ASR | Test endpointing, warm recognizer, optimized execution or faster model. Use recorded quiet and noisy inputs; vocabulary bias or reviewed corrections if supported. | Median <=1.0 s, p90 <=1.5 s, >=95% correct Ulu mentions. |
+| P3 TTS | Separate cache hits and misses; warm worker/profile phonemization, inference and file overhead; compare alternate inference configurations or TTS model on identical sentences; preserve prosody. | Median uncached first synth <=1.0 s, p90 <=1.5 s; no audible regression. |
+| P4 Scheduler | Keep whole sentences; vary opening length and safety margin only after other improvements; evaluate audible prosody and underruns. | Median first speech <=3.5 s, p90 <=5.0 s; >=95% of completed turns with max gap <=0.30 s. |
+
+P0 can be added as a safety layer before the model benchmark; preserve a baseline with and without it. Targets are proposed, not guarantees. No application changes were made.
+
+## Next experiment: four controlled blocks
+
+1. **Intelligence and compute.** Compare at least two candidates vs current Qwen model. Use 12 fixed typed prompts covering greetings, identity, geology, quartz/chips, astrolabe, cosmology, ambiguous language, follow-up, and longer reasoning, with three repeats per question/model (36 turns), separate cold/warm runs. Vision separately if supported.
+2. **Voice integration.** Same prompt set with saved audio recordings, voice, video and hardware; compare typed vs spoken input. Change ASR or TTS one at a time; control cache state and background workload.
+3. **Continuity and embodiment.** Use winning models and settings to vary startup safety margin and opening-sentence policy. Record every underrun, deliberate punctuation pause and audio duration; add video-on/off A/B runs with identical prompts. Evaluate lip-sync/animation transitions separately.
+4. **Character and research intelligence.** Build a small sourced research corpus (Cherokee cosmology, quartz and chip fabrication). Test topic routing with and without context (in particular cosmology vs materials). Score accuracy, evidence/uncertainty, nuance, relevance, persona and naturalness 1–5, blind the rater where practical; separately count hallucinations, ASR errors and repetition.
+
+Release gate: median onset <=3.5 s, p90 <=5.0 s, >=95% of completed turns with max gap <=0.30 s, median first token <=0.5 s, zero runaway repetition in the stress set, human-rated accuracy/persona >=4/5. These are provisional. Freeze 0.6.10 as the reference; do not promote a candidate merely because it speaks sooner if continuity or answer quality fails.
 
 ## Provenance
 
