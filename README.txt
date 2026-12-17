@@ -1,9 +1,49 @@
-Ulu 0.5 — expressive animation cycle and early speech
+Ulu 0.6.5 - continuous fast speech
 
-Quit Ulu (Cmd+Q). In Terminal type bash followed by a space and drag install-ulu.command into the window, then press Enter. No new dependencies. Keep your local llama-server running.
+Fast start now uses a first fragment of up to six complete words, a first follow-up of up to eight, then up to twelve words for subsequent chunks. Sentence/clause boundaries still take priority. Rendering does not merge queued fragments into oversized requests in fast mode. This targets playback starvation after the initial short chunk (observed up to 2.56 seconds of inter-clip silence). Fast start OFF preserves the original 0.6.2 thresholds. The panel counts synthesized audio chunks. Compare first speech, longest audio gap and natural phrasing on the same 20-30 word response with video off. Shorter fragments may affect prosody or change synthesis overhead; native timing verification is pending.
 
-Animation: a single persistent AVQueuePlayer queues the next video instead of removing/recreating the player during each state change. Current clips are allowed to finish before the next starts. A hello/greeting (or emergence) video plays once when Ulu opens or when its animation folder is selected. If idle, the next variation starts after roughly 15 seconds, with bored/bold/lying first, then other non-core clips in the selected folder about every 22 seconds. Core idle/listening/thinking/speaking clips are reserved for their corresponding states. The controller recognizes common clip names. This is clip sequencing, not lip sync; transitions can be delayed by the remaining length of a clip, and a mismatch between first/last video frames or decoding delay may still be visible.
+Ulu 0.6.4 - readability and safer fast start
 
-Speech: the first chunk is submitted after four completed words or an earlier full stop. Later chunks are rendered concurrently with playback. Shorter openings can slightly change phrasing/intonation, and perceived startup speed still depends on CPU synthesis time. Previous voice choices, name pronunciation, large figure and locally stored conversations remain.
+Conversation text is now 19 point with relaxed line spacing; speaker labels and input are larger. Voice selection is temporarily hidden and Bella is fixed for this benchmark. Sound starts ON and the Sound toggle remains available for text-only comparisons. Fast start requires at least four words in a non-final sentence fragment (unless the entire reply has already finished), instead of allowing an initial three-word sentence. The six-word upper threshold and subsequent chunking are unchanged. Compare first speech and longest gap; the new threshold may help but does not guarantee no underruns. Models and prompts remain unchanged.
 
-Source and scripts validated structurally here; macOS compilation and actual visual/audio behavior still need testing on your Mac.
+Ulu 0.6.3 - fast first audio test
+
+Fast start is ON by default. It submits the first completed short phrase or up to six completed words to Kokoro instead of waiting for up to twelve. Subsequent speech chunks use the same buffering as 0.6.2. Turn Fast start OFF to restore the prior thresholds. The timing panel shows the number of words in the first synthesized audio chunk. Compare identical prompts, voice, Concise and Single turn settings with video OFF. Watch First speech, First voice synthesis, Text to voice chunk and Longest audio gap. Earlier short chunks may hurt prosody or reintroduce underruns; do not assume speed improves before testing. No model or prompt changes from 0.6.2.
+
+Ulu 0.6.2 - concise response A/B test
+
+Concise is ON by default: 12-30 words for most replies, 3-10 for greetings, maximum 100 generated tokens. Turn Concise OFF to restore the previous prompt and 220-token limit. The models, voice and speech chunking/pipeline are unchanged. Video starts off. Compare the same spoken question and voice with Concise ON and OFF, keeping Single turn enabled. New metric "Text to voice chunk" measures time from first text to first chunk submitted to the speech queue (first voice synthesis measures queue/worker preparation until first WAV is ready). A lower total response time does not necessarily mean lower first-speech latency. Previous benchmark notes below.
+
+Ulu 0.6.1 - latency test
+
+The app starts with video OFF, voice OFF and Single turn ON. In this mode no AVPlayer is instantiated and the Kokoro process does not start until voice is enabled. Single turn sends only the current question and the existing system prompt (same 220-token maximum), to make repeated tests comparable. Benchmark conversations are saved separately in benchmark-history.json, leaving the previous history.json intact.
+
+Test procedure (use the same prompt and similar length microphone recordings):
+1. Keep Video OFF / Voice OFF. Type a question and note First text, Text finished, and Model first token. Repeat with the microphone to measure transcription.
+2. Keep Video OFF, enable Voice and wait a few seconds for the local voice worker to warm. Repeat the same question. Note First speech, First voice synthesis and Longest audio gap. Repeat twice, because cold starts may be slower.
+3. Enable Video and repeat the same question and voice setting. Compare the timings. Video is not instantiated when switched OFF.
+4. Send a screenshot of the timing panel. First text and speech are end-to-end from Send or Finish speaking; first model token is from the HTTP request, and synthesis includes first chunk scheduling/worker processing. First speech marks AVAudioPlayer.play(), not measured speaker output. Audio gap excludes silence encoded within each WAV.
+
+No model settings, prompt length limit, voice identity, or local server setup have changed from 0.6. Single turn can be disabled to include recent benchmark dialogue. The earlier saved conversation and animation folder remain intact.
+
+Ulu 0.6 - fluid local conversation (test build)
+
+Quit Ulu (Cmd+Q). In Terminal type bash followed by a space and drag install-ulu.command into the window, then press Enter. No new dependencies. Keep your local llama-server running on port 8091. The installer targets Intel macOS 13 or later and replaces the existing app only after successful compilation. Your saved conversation, animation folder, and voice preference are retained.
+
+Models: Qwen3-VL-4B-Instruct (requested from local llama-server), Whisper Base English (ggml-base.en.bin), and Kokoro v1.0 ONNX (Michael / Bella). The actual loaded language-model weights depend on your llama-server configuration.
+
+Changes:
+- Direct, clear research-assistant responses; lower sampling temperature, concise answers, and no unsolicited poetic framing. Existing chat history is retained.
+- Streamed text updates are batched to reduce SwiftUI work. Speech prioritizes complete sentences or clauses, avoiding the previous four-word opening. Synthesis remains concurrent with playback. Tiny pending fragments can be merged, and very short gaps no longer trigger a different animation.
+- Two persistent player layers prepare the next clip underneath the visible clip. The layer swap waits for the next clip to be ready and sought to its first frame. Idle variations play through; interactive states can switch sooner. If a clip cannot load, the controller attempts the idle fallback without deliberately blanking the visible layer.
+- Animation folder contents are cached until the folder is selected again.
+- Timing logs include transcription, first model token, first audible playback and audio gaps over 250 ms. Use Console.app (filter "Ulu latency") or Terminal: log stream --predicate 'process == "Ulu"' --level info
+
+Mac test checklist:
+1. Start llama-server, launch Ulu, select animations and wait for bored to idle. Confirm no black flashes or disappearing figure.
+2. Ask several short and long questions by typing and speaking. Confirm natural speech, analytical content, and no repeated animation changes in brief gaps.
+3. Stop during speech, then send another message. Check the character remains visible and the old reply does not continue.
+4. Compare the latency logs on first and subsequent requests. If Kokoro is slower than real-time, further model or hardware tuning may be required.
+5. Check the clips' first/last frames if there are still visible pose or framing jumps. This is clip sequencing, not lip sync.
+
+This build has not yet been compiled or run on macOS. Actual latency, video continuity and model behavior require testing on the target Mac.
