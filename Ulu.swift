@@ -26,7 +26,7 @@ final class VoiceWorker {
         proc.executableURL = python; proc.arguments = ["-u", script.path]; proc.standardInput = stdin; proc.standardOutput = stdout; proc.standardError = FileHandle.nullDevice
         try proc.run(); process = proc; input = stdin.fileHandleForWriting; output = stdout.fileHandleForReading
     }
-    private func request(_ fields: [String: String]) throws {
+    private func request(_ fields: [String: String]) throws -> Bool {
         try start()
         guard let input = input, let output = output else { throw failure("Kokoro process unavailable") }
         var payload = try JSONSerialization.data(withJSONObject: fields); payload.append(10)
@@ -40,11 +40,17 @@ final class VoiceWorker {
         guard let result = try JSONSerialization.jsonObject(with: line) as? [String: Any] else { throw failure("Unexpected Kokoro response") }
         if let message = result["error"] as? String { throw failure(message) }
         guard result["ok"] as? Bool == true else { throw failure("Kokoro failed") }
+        return result["cache_hit"] as? Bool ?? false
     }
-    func warm(voice: String) { queue.async { try? self.request(["warm": "1", "voice": voice]) } }
-    func synthesize(_ text: String, voice: String, to url: URL) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            queue.async { do { try self.request(["text": text, "path": url.path, "voice": voice]); continuation.resume() } catch { continuation.resume(throwing: error) } }
+    func warm(voice: String) { queue.async { _ = try? self.request(["warm": "1", "voice": voice]) } }
+    func synthesize(_ text: String, voice: String, to url: URL) async throws -> Bool {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Bool, Error>) in
+            queue.async {
+                do {
+                    let hit = try self.request(["text": text, "path": url.path, "voice": voice])
+                    continuation.resume(returning: hit)
+                } catch { continuation.resume(throwing: error) }
+            }
         }
     }
 }
@@ -62,6 +68,9 @@ struct TurnTimings {
     var firstChunkWords: Int?
     var audioChunks: Int?
     var words: Int?
+    var contextLabel: String?
+    var promptCharacters: Int?
+    var firstVoiceCacheHit: Bool?
     var stopped = false
 
     var firstChunkDelay: Double? {
@@ -105,17 +114,49 @@ struct TurnTimings {
     // Voice selection is temporarily hidden. Keep the existing voice worker support.
     let voiceName = "Bella"
     private var voiceID: String { voiceName == "Bella" ? "af_bella" : "am_michael" }
-    private lazy var projectKnowledge: String = {
+    // Parse the small, editable research file into topic sections once per launch.
+    private lazy var projectKnowledge: [String: String] = {
         guard let url = Bundle.main.url(forResource: "UluKnowledge", withExtension: "txt"),
-              let text = try? String(contentsOf: url, encoding: .utf8) else {
-            return "Thinking Rocks examines the mineral infrastructure of AI, from Cherokee cosmology and quartz to silicon chips and data centers."
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [:] }
+        var sections: [String: String] = [:]
+        var key: String?
+        for line in text.components(separatedBy: .newlines) {
+            if line.hasPrefix("# ") {
+                key = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            } else if let key = key, !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sections[key, default: ""] += line + "\n"
+            }
         }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sections
     }()
+    private func relevantResearch(to question: String, recent: [[String: String]]) -> (text: String, label: String) {
+        let q = question.lowercased()
+        let currentWords = Set(q.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        // In multi-turn mode, recover the topic for genuine short follow-ups.
+        // Never inject unrelated conversation history into single-turn benchmarks.
+        let followUp = currentWords.count <= 9 && ["it", "that", "this", "they", "them", "more", "why", "how", "there", "those"].contains(where: { currentWords.contains($0) })
+        let prior = (!singleTurn && followUp) ? (recent.dropLast().last(where: { $0["role"] == "user" })?["content"] ?? "") : ""
+        let source = q + " " + prior.lowercased()
+        let words = Set(source.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
+        let topics: [(String, [String], [String])] = [
+            ("Materials", ["quartz", "silicon", "silica", "semiconductor", "semiconductors", "microchip", "microchips", "chip", "chips", "crucible", "crucibles", "minerals", "mineral", "geology", "geological", "mineralogy", "amethyst", "copper", "computation", "hardware"], ["spruce pine", "data center", "data centre", "mineral body"]),
+            ("Cherokee", ["cherokee", "ulunsuti", "appalachian", "appalachia", "indigenous"], ["native american", "crystal myth"]),
+            ("Project", ["albertine", "residency", "atlanta", "asheville", "mete", "kutlu"], ["thinking rocks", "research project", "north carolina", "project about"]),
+            ("Jade Atlas", ["hongshan", "jade", "dalian", "nephrite", "niuheliang"], ["jade atlas"])
+        ]
+        let selected = topics.compactMap { topic -> (String, String)? in
+            guard topic.1.contains(where: { words.contains($0) }) || topic.2.contains(where: { source.contains($0) }),
+                  let body = projectKnowledge[topic.0] else { return nil }
+            return (topic.0, body.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return (selected.map { $0.1 }.joined(separator: "\n"), selected.isEmpty ? "Core" : selected.map { $0.0 }.joined(separator: " + "))
+    }
     @Published var folder: URL?
     @Published var active = false
     @Published var recording = false
     private var recorder: AVAudioRecorder?
+    private var whisperModelPrefetchStarted = false
+    private var prefetchTask: Task<Void, Never>?
     private var wav: URL?
     private var task: Task<Void, Never>?
     private let voiceWorker = VoiceWorker()
@@ -224,11 +265,27 @@ struct TurnTimings {
                 let rec = try AVAudioRecorder(url: file, settings: settings)
                 guard rec.record() else { status = "Could not start recording."; return }
                 wav = file; recorder = rec; recording = true; phase = "listening"; status = "Listening…"
+                prefetchWhisperModel()
             } catch { status = error.localizedDescription }
+        }
+    }
+    // Warm the model's filesystem cache during the first recording, without
+    // opening a network listener or retaining a second in-memory model.
+    private func prefetchWhisperModel() {
+        guard !whisperModelPrefetchStarted else { return }
+        whisperModelPrefetchStarted = true
+        let modelURL = home.appendingPathComponent("ulu-whisper/models/ggml-base.en.bin")
+        prefetchTask = Task.detached(priority: .utility) {
+            guard let stream = try? FileHandle(forReadingFrom: modelURL) else { return }
+            defer { try? stream.close() }
+            do {
+                while !Task.isCancelled, let data = try stream.read(upToCount: 1024 * 1024), !data.isEmpty {}
+            } catch {}
         }
     }
     func stopRecording() {
         guard recording, let file = wav else { return }
+        prefetchTask?.cancel(); prefetchTask = nil
         let transcriptionStarted = ProcessInfo.processInfo.systemUptime
         turnStarted = transcriptionStarted
         timings = TurnTimings()
@@ -240,9 +297,18 @@ struct TurnTimings {
                 let text = try await Task.detached(priority: .userInitiated) { () throws -> String in
                     defer { try? FileManager.default.removeItem(at: file); try? FileManager.default.removeItem(at: URL(fileURLWithPath: file.path + ".txt")) }
                     guard FileManager.default.isExecutableFile(atPath: whisper.path), FileManager.default.fileExists(atPath: model.path) else { throw NSError(domain: "Ulu", code: 1, userInfo: [NSLocalizedDescriptionKey: "Whisper isn't installed. Run install-whisper.command."]) }
-                    let p = Process(); p.executableURL = whisper; p.arguments = ["-m", model.path, "-f", file.path, "-l", "en", "-t", "4", "-otxt", "-of", file.path]; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-                    try p.run(); p.waitUntilExit()
-                    guard p.terminationStatus == 0 else { throw NSError(domain: "Ulu", code: 2, userInfo: [NSLocalizedDescriptionKey: "Whisper could not transcribe the recording."]) }
+                    let args = ["-m", model.path, "-f", file.path, "-l", "en", "-t", "4", "-otxt", "-of", file.path]
+                    func transcribe(_ extra: [String]) throws -> Int32 {
+                        let p = Process(); p.executableURL = whisper; p.arguments = args + extra
+                        p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+                        try p.run(); p.waitUntilExit()
+                        return p.terminationStatus
+                    }
+                    // We only need spoken text, not timestamp tokens. Retain the proven CLI
+                    // invocation as one fallback if this build rejects the flag.
+                    var result = try transcribe(["-nt"])
+                    if result != 0 { result = try transcribe([]) }
+                    guard result == 0 else { throw NSError(domain: "Ulu", code: 2, userInfo: [NSLocalizedDescriptionKey: "Whisper could not transcribe the recording."]) }
                     return try String(contentsOfFile: file.path + ".txt", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
                 }.value
                 let transcriptionTime = ProcessInfo.processInfo.systemUptime - transcriptionStarted
@@ -266,11 +332,16 @@ struct TurnTimings {
         messages.append(Message(role: "assistant", content: "")); let index = messages.count - 1
         active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; queuedChunkCount = 0; voiceError = nil; phase = "thinking"; status = "Thinking…"
         let basePrompt = """
-        You are Ulu, an original crystal character and Mete Kutlu's curious research companion in the digital laboratory of Thinking Rocks. Speak naturally in the first person as Ulu: warm, direct, intelligent, playful when appropriate, scientifically rigorous. Answer the actual question first. Treat your crystal identity as the project's fictional embodiment, not a claim of literal consciousness or a physical location. Don't volunteer generic AI disclaimers or repeatedly describe yourself as an assistant. If asked how you are, respond conversationally. If asked where you are, say the digital laboratory of Thinking Rocks. If asked who you are, introduce yourself as Ulu, a curious crystal and research companion. Take the project concept of AI's mineral body seriously: it refers to the material infrastructure of computation, not a literal organism. Distinguish documented science and cultural history from artistic interpretations. Do not invent facts, sources, fieldwork, access or Cherokee traditions. Do not force geology into unrelated questions. Avoid ornate metaphors, lecture-like lists and repetitive offers of help. Prefer clear spoken prose.
+        You're Ulu, an amethyst crystal character and Mete's curious research companion in the Thinking Rocks digital laboratory. Speak naturally as Ulu: warm, direct, curious, never flowery or robotic. Answer first. For greetings and character questions, answer in-world: “I'm Ulu, your crystal companion!” or “Amethyst, a purple variety of quartz.” If directly asked whether the software is conscious, answer truthfully. Be accurate about science and cultures; distinguish evidence from speculation. Never invent facts or experiences.
         """
-        let concisePrompt = " Usually reply in 12 to 30 words. Greetings and simple questions can be 3 to 10 words. Give a direct first sentence, ideally 3 to 8 words when natural, then one short explanatory sentence. Never add filler merely to reach a word count."
-        let naturalSpeechPrompt = " Start with a brief complete thought, then elaborate naturally. Prefer short sentences or meaningful clauses. Avoid abrupt fragments and long run-on sentences."
-        let system = ["role": "system", "content": basePrompt + "\nProject knowledge:\n" + projectKnowledge + (concise ? concisePrompt : "") + (voice ? naturalSpeechPrompt : "")]
+        let concisePrompt = " Usually 12–30 words; simple greetings 3–10. Open with a short, complete thought, then elaborate naturally. No filler."
+        let naturalSpeechPrompt = " Use brief, complete, speech-friendly sentences."
+        let research = relevantResearch(to: prompt, recent: recent)
+        let context = research.text.isEmpty ? "" : "\nRelevant research context:\n" + research.text
+        let systemText = basePrompt + (concise ? concisePrompt : "") + (voice ? naturalSpeechPrompt : "") + context
+        timings.contextLabel = research.label
+        timings.promptCharacters = systemText.count
+        let system = ["role": "system", "content": systemText]
         let maxTokens = concise ? 100 : 220
         task = Task {
             do {
@@ -446,9 +517,9 @@ struct TurnTimings {
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent("ulu-voice-\(UUID().uuidString).wav")
                 do {
                     if audioPlayer?.isPlaying != true && phase != "speaking" { status = "Preparing voice…" }
-                    try await voiceWorker.synthesize(sentence, voice: voiceID, to: file)
+                    let cacheHit = try await voiceWorker.synthesize(sentence, voice: voiceID, to: file)
                     guard session == voiceSession, !Task.isCancelled else { try? FileManager.default.removeItem(at: file); return }
-                    if timings.firstWavReady == nil { timings.firstWavReady = elapsed }
+                    if timings.firstWavReady == nil { timings.firstWavReady = elapsed; timings.firstVoiceCacheHit = cacheHit }
                     timings.audioChunks = (timings.audioChunks ?? 0) + 1
                     // Prepare the next audio player while the previous clip is still playing.
                     let preparedPlayer = try AVAudioPlayer(contentsOf: file)
@@ -776,6 +847,9 @@ struct LatencyPanel: View {
             Text("First text, text finished, first speech and speech finished are measured from Send or Finish speaking. Model and synthesis times isolate their own stages; text to voice chunk measures how long the speech buffer waits after the first text.")
                 .font(.caption).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let context = timing.contextLabel, let characters = timing.promptCharacters {
+                Text("Context: \(context) · \(characters) system characters" + (timing.firstVoiceCacheHit.map { $0 ? " · First voice: cached" : " · First voice: generated" } ?? "")).font(.caption).foregroundColor(.secondary)
+            }
             if !withVoice { Text("Text-only test: voice synthesis is disabled.").font(.caption).foregroundColor(.secondary) }
         }
         .padding(18)

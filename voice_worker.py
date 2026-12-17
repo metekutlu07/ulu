@@ -4,6 +4,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from collections import OrderedDict
 
 protocol = sys.stdout
 base = Path.home() / 'ulu-voice'
@@ -54,25 +55,44 @@ except Exception as exc:
     reply({'error': 'Could not load Kokoro: ' + str(exc)})
     sys.exit(1)
 
+# Small in-memory LRU of exact short utterances, with voice and punctuation intact.
+# No canned responses, disk cache, or alteration of generated wording.
+cache = OrderedDict()
+CACHE_LIMIT = 32
+MAX_CACHE_CHARS = 100
+
+def synthesize(text, voice):
+    if voice not in ('am_michael', 'af_bella'):
+        raise ValueError('Unsupported voice')
+    key = (voice, text)
+    if key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+    if NAME_PATTERN.search(text):
+        audio, rate = kokoro.create(with_names(text, tokenizer), voice=voice, speed=1.05, is_phonemes=True)
+    else:
+        audio, rate = kokoro.create(text, voice=voice, speed=1.05, lang='en-us')
+    result = (trim_edges(audio, rate, np).copy(), rate)
+    if len(text) <= MAX_CACHE_CHARS:
+        cache[key] = result
+        while len(cache) > CACHE_LIMIT:
+            cache.popitem(last=False)
+    return result
+
 for line in sys.stdin:
     try:
         req = json.loads(line)
         if req.get('warm'):
-            # Perform a tiny inference on startup as well as loading weights.
             with contextlib.redirect_stdout(sys.stderr):
-                kokoro.create('Hello.', voice=req.get('voice', 'am_michael'), speed=1.05, lang='en-us')
+                synthesize('Hello.', req.get('voice', 'am_michael'))
             reply({'ok': True})
             continue
         with contextlib.redirect_stdout(sys.stderr):
             text = req['text']
             voice = req.get('voice', 'am_michael')
-            if voice not in ('am_michael', 'af_bella'):
-                raise ValueError('Unsupported voice')
-            if NAME_PATTERN.search(text):
-                audio, rate = kokoro.create(with_names(text, tokenizer), voice=voice, speed=1.05, is_phonemes=True)
-            else:
-                audio, rate = kokoro.create(text, voice=voice, speed=1.05, lang='en-us')
-            sf.write(req['path'], trim_edges(audio, rate, np), rate)
-        reply({'ok': True})
+            cache_hit = (voice, text) in cache
+            audio, rate = synthesize(text, voice)
+            sf.write(req['path'], audio, rate)
+        reply({'ok': True, 'cache_hit': cache_hit})
     except Exception as exc:
         reply({'error': str(exc)})
