@@ -1,3 +1,7 @@
+Ulu 0.6.5 - continuous fast speech
+
+Fast start now uses a first fragment of up to six complete words, a first follow-up of up to eight, then up to twelve words for subsequent chunks. Sentence/clause boundaries still take priority. Rendering does not merge queued fragments into oversized requests in fast mode. This targets playback starvation after the initial short chunk (observed up to 2.56 seconds of inter-clip silence). Fast start OFF preserves the original 0.6.2 thresholds. The panel counts synthesized audio chunks. Compare first speech, longest audio gap and natural phrasing on the same 20-30 word response with video off. Shorter fragments may affect prosody or change synthesis overhead; native timing verification is pending.
+
 Ulu 0.6.4 - readability and safer fast start
 
 Conversation text is now 19 point with relaxed line spacing; speaker labels and input are larger. Voice selection is temporarily hidden and Bella is fixed for this benchmark. Sound starts ON and the Sound toggle remains available for text-only comparisons. Fast start requires at least four words in a non-final sentence fragment (unless the entire reply has already finished), instead of allowing an initial three-word sentence. The six-word upper threshold and subsequent chunking are unchanged. Compare first speech and longest gap; the new threshold may help but does not guarantee no underruns. Models and prompts remain unchanged.
