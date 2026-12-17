@@ -49,6 +49,25 @@ final class VoiceWorker {
     }
 }
 
+struct TurnTimings {
+    var transcription: Double?
+    var modelFirstToken: Double?
+    var firstText: Double?
+    var textComplete: Double?
+    var firstSpeech: Double?
+    var speechComplete: Double?
+    var firstChunkQueued: Double?
+    var firstWavReady: Double?
+    var longestAudioGap: Double?
+    var words: Int?
+    var stopped = false
+
+    var firstSynthesis: Double? {
+        guard let queued = firstChunkQueued, let ready = firstWavReady else { return nil }
+        return max(0, ready - queued)
+    }
+}
+
 @MainActor final class Ulu: NSObject, ObservableObject {
     @Published var messages: [Message] = []
     @Published var draft = ""
@@ -63,7 +82,17 @@ final class VoiceWorker {
     private var variationIndex = 0
     private var cachedVideos: [URL] = []
     @Published var status = "Ready"
-    @Published var voice = true
+    // Start the benchmark with no AVPlayer, no video decoding and no speech synthesis.
+    @Published var animationEnabled = false
+    @Published var singleTurn = true
+    @Published var voice = false {
+        didSet { if voice && !oldValue { voiceWorker.warm() } }
+    }
+    @Published var timings = TurnTimings()
+    private var turnStarted = ProcessInfo.processInfo.systemUptime
+    private var modelStarted = ProcessInfo.processInfo.systemUptime
+    private var lastAudioFinishedAt: Double?
+    private var elapsed: Double { ProcessInfo.processInfo.systemUptime - turnStarted }
     @Published var voiceName = "Michael" { didSet { UserDefaults.standard.set(voiceName, forKey: "uluVoiceName") } }
     @Published var folder: URL?
     @Published var active = false
@@ -77,8 +106,6 @@ final class VoiceWorker {
     private var readyAudio: [URL] = []
     private var firstChunkSent = false
     private var speechGapTask: Task<Void, Never>?
-    private var replyStartedAt = Date()
-    private var lastAudioEndedAt: Date?
     private var speechBusy: Bool { speechTask != nil || renderTask != nil || !readyAudio.isEmpty || !pendingSpeech.isEmpty }
     private var audioPlayer: AVAudioPlayer?
     private var pendingSpeech: [String] = []
@@ -88,16 +115,22 @@ final class VoiceWorker {
     private var spokenBuffer = ""
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private var dataDir: URL { home.appendingPathComponent("Library/Application Support/Ulu", isDirectory: true) }
-    private var history: URL { dataDir.appendingPathComponent("history.json") }
+    private var history: URL { dataDir.appendingPathComponent("benchmark-history.json") }
     override init() {
-        super.init(); voiceWorker.warm()
+        super.init()
         if let name = UserDefaults.standard.string(forKey: "uluVoiceName"), ["Michael", "Bella"].contains(name) { voiceName = name }
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: history), let saved = try? JSONDecoder().decode([Message].self, from: data) { messages = saved }
-        if let path = UserDefaults.standard.string(forKey: "animationFolder") { folder = URL(fileURLWithPath: path); refreshVideos(); greet() }
+        if let path = UserDefaults.standard.string(forKey: "animationFolder") { folder = URL(fileURLWithPath: path) }
     }
     func save() { if let data = try? JSONEncoder().encode(messages) { try? data.write(to: history, options: .atomic) } }
-    func clear() { guard !active && !recording else { return }; messages = []; save(); status = "New conversation" }
+    func clear() { guard !active && !recording else { return }; messages = []; timings = TurnTimings(); save(); status = "New conversation" }
+    func toggleAnimation() {
+        guard !active && !recording else { return }
+        animationEnabled.toggle()
+        if animationEnabled { refreshVideos(); greet() }
+        else { idleVariation = nil }
+    }
     func selectFolder() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false; panel.prompt = "Choose animation folder"
         if panel.runModal() == .OK, let url = panel.url { folder = url; UserDefaults.standard.set(url.path, forKey: "animationFolder"); variationIndex = 0; refreshVideos(); greet() }
@@ -132,7 +165,7 @@ final class VoiceWorker {
         idleVariationID = UUID(); nextVariationAt = Date().addingTimeInterval(15)
     }
     func idleTick() {
-        guard phase == "idle", !active, !recording, Date() >= nextVariationAt else { return }
+        guard animationEnabled, phase == "idle", !active, !recording, Date() >= nextVariationAt else { return }
         let reserved = ["idle", "speaking", "listening", "thinking", "hello", "emergence"]
         let extras = videoFiles().filter { url in !reserved.contains { matches(url, state: $0) } }
         // Bored first, then rotate through every remaining expressive clip.
@@ -143,6 +176,7 @@ final class VoiceWorker {
         idleVariationID = UUID(); nextVariationAt = Date().addingTimeInterval(22)
     }
     func animationPlan() -> AnimationPlan? {
+        guard animationEnabled else { return nil }
         let idle = animation(for: "idle") ?? videoFiles().first
         if phase == "idle", let variation = idleVariation, variation != idle {
             return AnimationPlan(url: variation, fallback: idle, oneShot: idleVariationID, phase: phase)
@@ -151,7 +185,7 @@ final class VoiceWorker {
         return AnimationPlan(url: url, fallback: idle, oneShot: nil, phase: phase)
     }
     var animationNotice: String? {
-        if phase == "speaking", folder != nil, animation(for: "speaking") == nil { return "Speaking animation not found. Use speaking.mp4 or talking.mp4." }
+        if animationEnabled, phase == "speaking", folder != nil, animation(for: "speaking") == nil { return "Speaking animation not found. Use speaking.mp4 or talking.mp4." }
         return nil
     }
     func startRecording() {
@@ -170,8 +204,10 @@ final class VoiceWorker {
     }
     func stopRecording() {
         guard recording, let file = wav else { return }
+        let transcriptionStarted = ProcessInfo.processInfo.systemUptime
+        turnStarted = transcriptionStarted
+        timings = TurnTimings()
         recorder?.stop(); recorder = nil; recording = false; active = true; phase = "thinking"; status = "Transcribing locally…"
-        let transcriptionStarted = Date()
         let whisper = home.appendingPathComponent("ulu-whisper/build/bin/whisper-cli")
         let model = home.appendingPathComponent("ulu-whisper/models/ggml-base.en.bin")
         Task {
@@ -184,26 +220,33 @@ final class VoiceWorker {
                     guard p.terminationStatus == 0 else { throw NSError(domain: "Ulu", code: 2, userInfo: [NSLocalizedDescriptionKey: "Whisper could not transcribe the recording."]) }
                     return try String(contentsOfFile: file.path + ".txt", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
                 }.value
-                NSLog("Ulu latency: transcription %.2fs", Date().timeIntervalSince(transcriptionStarted))
+                let transcriptionTime = ProcessInfo.processInfo.systemUptime - transcriptionStarted
+                NSLog("Ulu latency: transcription %.2fs", transcriptionTime)
+                timings.transcription = transcriptionTime
                 active = false; draft = text
-                if text.isEmpty { phase = "idle"; status = "No speech detected" } else { send() }
+                if text.isEmpty { phase = "idle"; status = "No speech detected" }
+                else { send(turnStart: transcriptionStarted, transcriptionTime: transcriptionTime) }
             } catch { active = false; phase = "idle"; status = error.localizedDescription }
         }
     }
-    func send() {
+    func send(turnStart: Double? = nil, transcriptionTime: Double? = nil) {
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !active, !recording else { return }
+        turnStarted = turnStart ?? ProcessInfo.processInfo.systemUptime
+        timings = TurnTimings()
+        timings.transcription = transcriptionTime
+        lastAudioFinishedAt = nil
         draft = ""; messages.append(Message(role: "user", content: prompt)); save()
-        let recent = Array(messages.suffix(10)).map { ["role": $0.role, "content": String($0.content.prefix(1800))] }
+        let recent: [[String: String]] = singleTurn ? [["role": "user", "content": prompt]] : Array(messages.suffix(10)).map { ["role": $0.role, "content": String($0.content.prefix(1800))] }
         messages.append(Message(role: "assistant", content: "")); let index = messages.count - 1
         active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; voiceError = nil; phase = "thinking"; status = "Thinking…"
-        replyStartedAt = Date(); lastAudioEndedAt = nil
         let system = ["role": "system", "content": "You are Ulu, Mete Kutlu's research assistant. Answer the actual question directly, in clear, natural conversational English. Lead with the answer, then give relevant facts or reasoning. Be precise, analytical, grounded and concise; usually two or three sentences unless more detail is requested. Explain concepts plainly without adopting a poetic or philosophical persona. Do not use metaphors, lyrical language, anthropomorphism, cosmic speculation or decorative introductions unless explicitly requested. Do not force geology, crystals or Thinking Rocks into unrelated topics. Do not imitate poetic wording in previous replies. Distinguish facts from hypotheses, admit uncertainty, and never invent sources, facts or access to tools. Use ordinary speech-friendly prose rather than markdown when possible."]
         task = Task {
             do {
                 var req = URLRequest(url: URL(string: "http://127.0.0.1:8091/v1/chat/completions")!)
                 req.httpMethod = "POST"; req.timeoutInterval = 180; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.httpBody = try JSONSerialization.data(withJSONObject: ["model": "Qwen3-VL-4B-Instruct", "messages": [system] + recent, "stream": true, "temperature": 0.35, "max_tokens": 220] as [String: Any])
+                modelStarted = ProcessInfo.processInfo.systemUptime
                 let (bytes, response) = try await URLSession.shared.bytes(for: req)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "Ulu", code: 3, userInfo: [NSLocalizedDescriptionKey: "Local model returned an error. Check llama-server."]) }
                 var receivedFirstToken = false
@@ -215,14 +258,17 @@ final class VoiceWorker {
                     let value = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                     if value == "[DONE]" { break }
                     guard let obj = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any], let choices = obj["choices"] as? [[String: Any]], let delta = choices.first?["delta"] as? [String: Any], let token = delta["content"] as? String else { continue }
-                    if !receivedFirstToken {
-                        receivedFirstToken = true
-                        NSLog("Ulu latency: first model token %.2fs", Date().timeIntervalSince(replyStartedAt))
-                    }
+                    guard !token.isEmpty else { continue }
                     displayedReply += token
+                    if !receivedFirstToken && !displayedReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        receivedFirstToken = true
+                        timings.modelFirstToken = ProcessInfo.processInfo.systemUptime - modelStarted
+                        NSLog("Ulu latency: first model token %.2fs", timings.modelFirstToken ?? 0)
+                    }
                     // Limit SwiftUI layout work without delaying the speech pipeline.
-                    if Date().timeIntervalSince(lastUIUpdate) >= 0.04 {
+                    if (receivedFirstToken && timings.firstText == nil) || Date().timeIntervalSince(lastUIUpdate) >= 0.04 {
                         messages[index].content = displayedReply; lastUIUpdate = Date()
+                        if receivedFirstToken && timings.firstText == nil { timings.firstText = elapsed }
                     }
                     if voice { spokenBuffer += token; flushSpeech(final: false) }
                     if voiceError == nil && audioPlayer?.isPlaying != true && phase != "speaking" {
@@ -231,6 +277,8 @@ final class VoiceWorker {
                     }
                 }
                 messages[index].content = displayedReply
+                timings.textComplete = elapsed
+                timings.words = displayedReply.split(whereSeparator: { $0.isWhitespace }).count
                 if voice { flushSpeech(final: true) }; generationDone = true; save()
                 if !speechBusy { finish() }
             } catch {
@@ -279,6 +327,7 @@ final class VoiceWorker {
     private func speak(_ text: String) {
         let clean = text.replacingOccurrences(of: "*", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, voiceError == nil else { return }
+        if timings.firstChunkQueued == nil { timings.firstChunkQueued = elapsed }
         pendingSpeech.append(clean)
         startRendering()
     }
@@ -300,6 +349,7 @@ final class VoiceWorker {
                     if audioPlayer?.isPlaying != true && phase != "speaking" { status = "Preparing voice…" }
                     try await voiceWorker.synthesize(sentence, voice: voiceName == "Bella" ? "af_bella" : "am_michael", to: file)
                     guard session == voiceSession, !Task.isCancelled else { try? FileManager.default.removeItem(at: file); return }
+                    if timings.firstWavReady == nil { timings.firstWavReady = elapsed }
                     readyAudio.append(file)
                     startPlayback()
                 } catch {
@@ -325,13 +375,18 @@ final class VoiceWorker {
                     audioPlayer = player; player.prepareToPlay()
                     guard player.play() else { throw NSError(domain: "Michael", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not play audio"]) }
                     speechGapTask?.cancel(); speechGapTask = nil
-                    if let ended = lastAudioEndedAt {
-                        let gap = Date().timeIntervalSince(ended)
+                    if let ended = lastAudioFinishedAt {
+                        let gap = max(0, elapsed - ended)
+                        timings.longestAudioGap = max(timings.longestAudioGap ?? 0, gap)
                         if gap > 0.25 { NSLog("Ulu latency: audio underrun %.2fs", gap) }
-                    } else { NSLog("Ulu latency: first audio %.2fs", Date().timeIntervalSince(replyStartedAt)) }
+                    } else {
+                        timings.firstSpeech = elapsed
+                        timings.longestAudioGap = 0
+                        NSLog("Ulu latency: first audio %.2fs", elapsed)
+                    }
                     phase = "speaking"; status = "Speaking · \(voiceName)"
                     while player.isPlaying { try await Task.sleep(nanoseconds: 20_000_000) }
-                    audioPlayer = nil; lastAudioEndedAt = Date()
+                    audioPlayer = nil; lastAudioFinishedAt = elapsed
                 } catch {
                     guard session == voiceSession, !Task.isCancelled else { return }
                     audioPlayer = nil
@@ -367,9 +422,14 @@ final class VoiceWorker {
         for file in readyAudio { try? FileManager.default.removeItem(at: file) }
         readyAudio.removeAll(); pendingSpeech.removeAll(); spokenBuffer = ""
     }
-    private func finish() { speechGapTask?.cancel(); speechGapTask = nil; active = false; phase = "idle"; status = voiceError ?? "Ready · \(voiceName)" }
+    private func finish() {
+        if voice, voiceError == nil, !timings.stopped { timings.speechComplete = lastAudioFinishedAt }
+        speechGapTask?.cancel(); speechGapTask = nil; active = false; phase = "idle"
+        status = voiceError ?? (timings.stopped ? "Stopped" : "Ready")
+    }
     func stop() {
         guard status != "Transcribing locally…" else { return }
+        timings.stopped = true
         if generationDone { stopVoice(); finish(); return }
         task?.cancel(); stopVoice(); status = "Stopping…"
     }
@@ -572,21 +632,85 @@ final class AnimationView: NSView {
     static func dismantleNSView(_ v: AnimationView, coordinator: Coordinator) { coordinator.close() }
 }
 
+struct LatencyPanel: View {
+    let timing: TurnTimings
+    let withVoice: Bool
+
+    private func metric(_ label: String, _ seconds: Double?, emphasis: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label).font(.caption).foregroundColor(.secondary)
+            Text(seconds.map { String(format: "%.2f s", $0) } ?? "—")
+                .font(.system(size: emphasis ? 24 : 17, weight: .medium, design: .monospaced))
+                .foregroundColor(emphasis ? Color(red: 0.78, green: 0.67, blue: 0.96) : .primary)
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Response timing").font(.headline)
+                Spacer()
+                if let words = timing.words { Text("\(words) words").font(.caption).foregroundColor(.secondary) }
+                if timing.stopped { Text("Stopped").font(.caption).foregroundColor(.secondary) }
+            }
+            HStack(spacing: 12) {
+                metric("Transcription", timing.transcription)
+                metric("First text", timing.firstText, emphasis: true)
+                metric("Text finished", timing.textComplete)
+                metric("First speech", timing.firstSpeech, emphasis: true)
+            }
+            HStack(spacing: 12) {
+                metric("Model first token", timing.modelFirstToken)
+                metric("First voice synthesis", timing.firstSynthesis)
+                metric("Speech finished", timing.speechComplete)
+                metric("Longest audio gap", timing.longestAudioGap)
+            }
+            Text("First text, text finished, first speech and speech finished are measured from Send or Finish speaking. Model and synthesis times isolate their own stages.")
+                .font(.caption).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if !withVoice { Text("Text-only test: voice synthesis is disabled.").font(.caption).foregroundColor(.secondary) }
+        }
+        .padding(18)
+        .background(Color.white.opacity(0.055))
+    }
+}
+
 @MainActor struct ContentView: View {
     @StateObject private var ulu = Ulu()
     let lavender = Color(red: 0.78, green: 0.67, blue: 0.96)
     var body: some View {
         VStack(spacing: 0) {
-            HStack { Text("Ulu").font(.system(size: 24, weight: .semibold)); Text("Thinking Rocks").foregroundColor(.secondary); Spacer(); Button("Animations") { ulu.selectFolder() }; Button("New chat") { ulu.clear() }.disabled(ulu.active || ulu.recording) }.padding(20)
+            HStack {
+                Text("Ulu").font(.system(size: 24, weight: .semibold))
+                Text("Latency test").foregroundColor(.secondary)
+                Spacer()
+                Button(ulu.animationEnabled ? "Video: On" : "Video: Off") { ulu.toggleAnimation() }
+                    .disabled(ulu.active || ulu.recording)
+                if ulu.animationEnabled {
+                    Button("Animations") { ulu.selectFolder() }.disabled(ulu.active || ulu.recording)
+                }
+                Toggle("Single turn", isOn: $ulu.singleTurn).toggleStyle(.switch).disabled(ulu.active || ulu.recording)
+                Button("New chat") { ulu.clear() }.disabled(ulu.active || ulu.recording)
+            }.padding(20)
             Divider().opacity(0.35)
-            ZStack { Color.black; if let plan = ulu.animationPlan() { LoopVideo(plan: plan) } else { VStack(spacing: 12) { Image(systemName: "diamond").font(.system(size: 64, weight: .ultraLight)).foregroundColor(lavender); Button("Choose Ulu's animations") { ulu.selectFolder() }.buttonStyle(.plain).foregroundColor(lavender) } } }.frame(height: 500)
-            Text(ulu.status).font(.system(size: 12, design: .monospaced)).foregroundColor(lavender).padding(.bottom, 6)
-            if let notice = ulu.animationNotice { Text(notice).font(.caption).foregroundColor(.secondary).padding(.bottom, 6) }
+            if ulu.animationEnabled {
+                ZStack {
+                    Color.black
+                    if let plan = ulu.animationPlan() { LoopVideo(plan: plan) }
+                    else { Button("Choose Ulu's animations") { ulu.selectFolder() }.buttonStyle(.plain).foregroundColor(lavender) }
+                }.frame(height: 400)
+                if let notice = ulu.animationNotice { Text(notice).font(.caption).foregroundColor(.secondary) }
+            }
+            LatencyPanel(timing: ulu.timings, withVoice: ulu.voice)
+            Text(ulu.status).font(.system(size: 12, design: .monospaced)).foregroundColor(lavender).padding(.vertical, 8)
+            Divider().opacity(0.35)
             ScrollViewReader { proxy in ScrollView { VStack(alignment: .leading, spacing: 18) { ForEach(ulu.messages) { message in VStack(alignment: .leading, spacing: 6) { Text(message.role == "user" ? "Mete" : "Ulu").font(.caption).foregroundColor(message.role == "user" ? .secondary : lavender); Text(message.content.isEmpty ? "…" : message.content).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.id(message.id) }; Color.clear.frame(height: 1).id("bottom") }.padding(22) }.onChange(of: ulu.messages.last?.content ?? "") { _ in proxy.scrollTo("bottom", anchor: .bottom) } }
             Divider().opacity(0.35)
-            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Voice", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active); Picker("Voice", selection: $ulu.voiceName) { Text("Michael").tag("Michael"); Text("Bella").tag("Bella") }.labelsHidden().frame(width: 105).disabled(ulu.active || ulu.recording); Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
-        }.frame(minWidth: 880, idealWidth: 940, minHeight: 780, idealHeight: 860).background(Color.black).preferredColorScheme(.dark)
-            .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in ulu.idleTick() }
+            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Voice", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Picker("Voice", selection: $ulu.voiceName) { Text("Michael").tag("Michael"); Text("Bella").tag("Bella") }.labelsHidden().frame(width: 105).disabled(ulu.active || ulu.recording); Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
+        }.frame(minWidth: 740, idealWidth: 900, minHeight: ulu.animationEnabled ? 900 : 520, idealHeight: ulu.animationEnabled ? 980 : 650).background(Color.black).preferredColorScheme(.dark)
+            .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in if ulu.animationEnabled { ulu.idleTick() } }
     }
 }
 
