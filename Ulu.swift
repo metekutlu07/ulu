@@ -203,7 +203,7 @@ final class VoiceWorker {
             do {
                 var req = URLRequest(url: URL(string: "http://127.0.0.1:8091/v1/chat/completions")!)
                 req.httpMethod = "POST"; req.timeoutInterval = 180; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try JSONSerialization.data(withJSONObject: ["model": "Qwen3-VL-4B-Instruct", "messages": [system] + recent, "stream": true, "temperature": 0.35, "max_tokens": 220])
+                req.httpBody = try JSONSerialization.data(withJSONObject: ["model": "Qwen3-VL-4B-Instruct", "messages": [system] + recent, "stream": true, "temperature": 0.35, "max_tokens": 220] as [String: Any])
                 let (bytes, response) = try await URLSession.shared.bytes(for: req)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "Ulu", code: 3, userInfo: [NSLocalizedDescriptionKey: "Local model returned an error. Check llama-server."]) }
                 var receivedFirstToken = false
@@ -424,6 +424,7 @@ final class AnimationView: NSView {
         private var closed = false
         private var loaded: [URL?] = [nil, nil]
         private var prepared = [false, false]
+        private var loadIDs = [UUID(), UUID()]
         private var observations: [NSKeyValueObservation] = []
         private var itemObservations: [NSKeyValueObservation?] = [nil, nil]
         private var endObservers: [NSObjectProtocol?] = [nil, nil]
@@ -437,7 +438,8 @@ final class AnimationView: NSView {
                 players[i].automaticallyWaitsToMinimizeStalling = false
                 view.surfaces[i].player = players[i]
                 observations.append(view.surfaces[i].observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in
-                    DispatchQueue.main.async { self?.advanceIfReady() }
+                    guard let coordinator = self else { return }
+                    DispatchQueue.main.async { coordinator.advanceIfReady() }
                 })
             }
         }
@@ -483,37 +485,48 @@ final class AnimationView: NSView {
             endObservers[i] = nil
             player.replaceCurrentItem(with: nil)
             loaded[i] = url
+            let loadID = UUID()
+            loadIDs[i] = loadID
             let item = AVPlayerItem(url: url)
             player.replaceCurrentItem(with: item)
-            endObservers[i] = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self, weak item] _ in
+            endObservers[i] = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                guard let coordinator = self else { return }
                 DispatchQueue.main.async {
-                    guard let self = self, let item = item, self.players[i].currentItem === item, self.front == i else { return }
-                    self.currentEnded = true
-                    self.advanceIfReady()
+                    guard !coordinator.closed, coordinator.loadIDs[i] == loadID, coordinator.front == i else { return }
+                    coordinator.currentEnded = true
+                    coordinator.advanceIfReady()
                 }
             }
-            itemObservations[i] = item.observe(\.status, options: [.initial, .new]) { [weak self, weak item] _, _ in
+            itemObservations[i] = item.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
+                guard let coordinator = self else { return }
                 DispatchQueue.main.async {
-                    guard let self = self, let item = item, !self.closed, self.players[i].currentItem === item else { return }
-                    if item.status == .failed {
-                        self.failedURLs.insert(url)
-                        if self.front == i { self.currentEnded = true }
+                    // Only inspect AVPlayerItem on the main actor. Immutable loadID
+                    // rejects callbacks from retired clips without sharing weak captures.
+                    guard !coordinator.closed, coordinator.loadIDs[i] == loadID,
+                          let currentItem = coordinator.players[i].currentItem else { return }
+                    if currentItem.status == .failed {
+                        coordinator.failedURLs.insert(url)
+                        if coordinator.front == i { coordinator.currentEnded = true }
                         NSLog("Ulu animation failed: %@", url.lastPathComponent)
-                        self.prepareNext()
+                        coordinator.prepareNext()
                         return
                     }
-                    guard item.status == .readyToPlay, self.front != i else { return }
-                    // Seek explicitly so the paused standby surface decodes frame zero.
-                    self.players[i].seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+                    guard currentItem.status == .readyToPlay, coordinator.front != i else { return }
+                    coordinator.players[i].seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak coordinator] finished in
+                        guard finished, let owner = coordinator else { return }
                         DispatchQueue.main.async {
-                            guard let self = self, let item = item, !self.closed, self.players[i].currentItem === item else { return }
-                            self.prepared[i] = true
-                            if self.view?.surfaces[i].isReadyForDisplay != true, self.players[i].status == .readyToPlay {
-                                self.players[i].preroll(atRate: 1) { [weak self] _ in
-                                    DispatchQueue.main.async { self?.advanceIfReady() }
+                            guard !owner.closed, owner.loadIDs[i] == loadID, owner.front != i else { return }
+                            owner.prepared[i] = true
+                            if owner.view?.surfaces[i].isReadyForDisplay != true, owner.players[i].status == .readyToPlay {
+                                owner.players[i].preroll(atRate: 1) { [weak owner] _ in
+                                    guard let readyOwner = owner else { return }
+                                    DispatchQueue.main.async {
+                                        guard !readyOwner.closed, readyOwner.loadIDs[i] == loadID else { return }
+                                        readyOwner.advanceIfReady()
+                                    }
                                 }
                             }
-                            self.advanceIfReady()
+                            owner.advanceIfReady()
                         }
                     }
                 }
