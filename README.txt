@@ -1,3 +1,7 @@
+Ulu 0.6.4 - readability and safer fast start
+
+Conversation text is now 19 point with relaxed line spacing; speaker labels and input are larger. Voice selection is temporarily hidden and Bella is fixed for this benchmark. Sound starts ON and the Sound toggle remains available for text-only comparisons. Fast start requires at least four words in a non-final sentence fragment (unless the entire reply has already finished), instead of allowing an initial three-word sentence. The six-word upper threshold and subsequent chunking are unchanged. Compare first speech and longest gap; the new threshold may help but does not guarantee no underruns. Models and prompts remain unchanged.
+
 Ulu 0.6.3 - fast first audio test
 
 Fast start is ON by default. It submits the first completed short phrase or up to six completed words to Kokoro instead of waiting for up to twelve. Subsequent speech chunks use the same buffering as 0.6.2. Turn Fast start OFF to restore the prior thresholds. The timing panel shows the number of words in the first synthesized audio chunk. Compare identical prompts, voice, Concise and Single turn settings with video OFF. Watch First speech, First voice synthesis, Text to voice chunk and Longest audio gap. Earlier short chunks may hurt prosody or reintroduce underruns; do not assume speed improves before testing. No model or prompt changes from 0.6.2.
