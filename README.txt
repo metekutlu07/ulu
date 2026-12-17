@@ -1,3 +1,15 @@
+Ulu 0.6.1 - latency test
+
+The app starts with video OFF, voice OFF and Single turn ON. In this mode no AVPlayer is instantiated and the Kokoro process does not start until voice is enabled. Single turn sends only the current question and the existing system prompt (same 220-token maximum), to make repeated tests comparable. Benchmark conversations are saved separately in benchmark-history.json, leaving the previous history.json intact.
+
+Test procedure (use the same prompt and similar length microphone recordings):
+1. Keep Video OFF / Voice OFF. Type a question and note First text, Text finished, and Model first token. Repeat with the microphone to measure transcription.
+2. Keep Video OFF, enable Voice and wait a few seconds for the local voice worker to warm. Repeat the same question. Note First speech, First voice synthesis and Longest audio gap. Repeat twice, because cold starts may be slower.
+3. Enable Video and repeat the same question and voice setting. Compare the timings. Video is not instantiated when switched OFF.
+4. Send a screenshot of the timing panel. First text and speech are end-to-end from Send or Finish speaking; first model token is from the HTTP request, and synthesis includes first chunk scheduling/worker processing. First speech marks AVAudioPlayer.play(), not measured speaker output. Audio gap excludes silence encoded within each WAV.
+
+No model settings, prompt length limit, voice identity, or local server setup have changed from 0.6. Single turn can be disabled to include recent benchmark dialogue. The earlier saved conversation and animation folder remain intact.
+
 Ulu 0.6 - fluid local conversation (test build)
 
 Quit Ulu (Cmd+Q). In Terminal type bash followed by a space and drag install-ulu.command into the window, then press Enter. No new dependencies. Keep your local llama-server running on port 8091. The installer targets Intel macOS 13 or later and replaces the existing app only after successful compilation. Your saved conversation, animation folder, and voice preference are retained.
