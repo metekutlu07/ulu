@@ -5,17 +5,31 @@ Working reference: Ulu 0.6.10. This closes the latency optimization phase before
 
 ## Results
 
-20 distinct screenshot observations, manually transcribed; [raw measurements (CSV)](measurements.csv). The earlier UI is not version-labelled, so it is a separate observational cohort, not a confirmed release.
+35 distinct screenshot observations, manually transcribed; [raw measurements (CSV)](measurements.csv). The first four batches (A–D) are ordered by screenshot submission, not verified software versions. Only the final two (E–F) display their build labels.
 
-| Cohort | n | Mean first speech | Median | Range | Mean longest gap | Gap >0.3 s |
+| Batch | n | Mean first speech | Median | Range | Mean longest gap | Gap >0.3 s |
 |---|---:|---:|---:|---:|---:|---:|
-| Earlier UI | 7 | 5.02 s | 4.79 s | 3.50–8.75 s | 0.95 s | 4/7 |
-| 0.6.9 | 6 | 5.74 s | 5.62 s | 3.64–8.81 s | 0.01 s | 0/6 |
-| 0.6.10 | 7 | 5.78 s | 5.85 s | 3.81–8.35 s | 0.01 s* | 0/7* |
+| A: Video off, voice on | 4 | 4.89 s | 5.04 s | 3.69–5.80 s | 0.44 s | 1/4 |
+| B: Video on | 5 | 7.02 s | 5.64 s | 4.86–13.41 s | 0.01 s | 0/5 |
+| C: Early voice | 6 | 4.78 s | 4.27 s | 2.93–9.58 s | 1.16 s | 3/6 |
+| D: Late pre-0.6.9 | 7 | 5.02 s | 4.79 s | 3.50–8.75 s | 0.95 s | 4/7 |
+| E: 0.6.9 | 6 | 5.74 s | 5.62 s | 3.64–8.81 s | 0.01 s | 0/6 |
+| F: 0.6.10 | 7 | 5.78 s | 5.85 s | 3.81–8.35 s | 0.01 s* | 0/7* |
 
-*One 0.6.10 turn was still playing; its gap is provisional. All 12 completed adaptive-build turns had a measured 0.01 s longest gap. This is a playback metric, not a measurement of every acoustic pause or naturalness. The prompts, cache state, warm-up, and response lengths vary, and the sample is small and not randomized. The results are descriptive rather than a causal or statistically significant comparison.*
+### Median per-stage latency
 
-Mean startup increased by 0.04 s from 0.6.9 to 0.6.10 (rounded); no meaningful improvement is established. Playback continuity improved strongly relative to the earlier UI screenshots.
+| Batch | Transcription | Model first token | First voice synthesis |
+|---|---:|---:|---:|
+| A | 1.45 s | 0.31 s | 1.75 s |
+| B | 1.58 s | 0.59 s | 1.85 s |
+| C | 1.48 s | 0.34 s | 1.43 s |
+| D | 1.49 s | 0.33 s | 1.86 s |
+| E | 1.46 s | 0.26 s | 1.70 s |
+| F | 1.51 s | 0.41 s | 1.58 s |
+
+*One F turn was still playing; its gap is provisional. One C observation shows a transitional status despite displaying speech completion. All 12 completed adaptive-build turns had a measured 0.01 s longest gap. This is a playback metric, not a measure of every acoustic pause or naturalness. Differences in prompts, video state, cache, warm-up, and response lengths preclude causal comparison.*
+
+The fastest early reply began at 2.93 s but had a 2.31 s interruption. The worst gap in C was 3.33 s. Batch B already had smooth measured gaps, but its 13.41 s onset outlier included 8.82 s model delay. This does not establish a video penalty. Mean onset was 4.89 s initially and 5.78 s in the final group, with no demonstrated improvement in overall startup. Relative to D, the verified adaptive builds consistently maintained smooth audio. Mean onset increased by 0.04 s between E and F (rounded); no meaningful improvement is established.
 
 ```mermaid
 flowchart LR
@@ -56,7 +70,7 @@ Freeze 0.6.10 as the working reference, not a fully validated production release
 
 ## Provenance
 
-- User-provided timing screenshots dated 17 December 2026, 20 distinct panels selected from the last three screenshot cohorts. Duplicates excluded. Missing values are blank; earlier UI version is not verified. Prior unversioned exploratory screenshots were not included.
+- User-provided timing screenshots dated 17 December 2026, 35 distinct panels across the six screenshot batches, in submission order. Duplicates excluded. Missing values are blank; the four earlier batch build numbers are not verified.
 - 0.6.9: [d5ee324](https://github.com/metekutlu07/ulu/commit/d5ee324c8e972928b8720b9a84537e05955820b1)
 - 0.6.10: [0943195](https://github.com/metekutlu07/ulu/commit/0943195f6bddd15181abf765773009a5ea9f2f64)
 - Source branch: `fix/ulu-0.6-fluid-conversation`. No application changes were made for this report.
