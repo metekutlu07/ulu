@@ -62,6 +62,11 @@ struct TurnTimings {
     var words: Int?
     var stopped = false
 
+    var firstChunkDelay: Double? {
+        guard let text = firstText, let chunk = firstChunkQueued else { return nil }
+        return max(0, chunk - text)
+    }
+
     var firstSynthesis: Double? {
         guard let queued = firstChunkQueued, let ready = firstWavReady else { return nil }
         return max(0, ready - queued)
@@ -85,6 +90,7 @@ struct TurnTimings {
     // Start the benchmark with no AVPlayer, no video decoding and no speech synthesis.
     @Published var animationEnabled = false
     @Published var singleTurn = true
+    @Published var concise = true
     @Published var voice = false {
         didSet { if voice && !oldValue { voiceWorker.warm() } }
     }
@@ -240,12 +246,15 @@ struct TurnTimings {
         let recent: [[String: String]] = singleTurn ? [["role": "user", "content": prompt]] : Array(messages.suffix(10)).map { ["role": $0.role, "content": String($0.content.prefix(1800))] }
         messages.append(Message(role: "assistant", content: "")); let index = messages.count - 1
         active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; voiceError = nil; phase = "thinking"; status = "Thinking…"
-        let system = ["role": "system", "content": "You are Ulu, Mete Kutlu's research assistant. Answer the actual question directly, in clear, natural conversational English. Lead with the answer, then give relevant facts or reasoning. Be precise, analytical, grounded and concise; usually two or three sentences unless more detail is requested. Explain concepts plainly without adopting a poetic or philosophical persona. Do not use metaphors, lyrical language, anthropomorphism, cosmic speculation or decorative introductions unless explicitly requested. Do not force geology, crystals or Thinking Rocks into unrelated topics. Do not imitate poetic wording in previous replies. Distinguish facts from hypotheses, admit uncertainty, and never invent sources, facts or access to tools. Use ordinary speech-friendly prose rather than markdown when possible."]
+        let basePrompt = "You are Ulu, Mete Kutlu's research assistant. Answer the actual question directly, in clear, natural conversational English. Lead with the answer, then give relevant facts or reasoning. Be precise, analytical, grounded and concise; usually two or three sentences unless more detail is requested. Explain concepts plainly without adopting a poetic or philosophical persona. Do not use metaphors, lyrical language, anthropomorphism, cosmic speculation or decorative introductions unless explicitly requested. Do not force geology, crystals or Thinking Rocks into unrelated topics. Do not imitate poetic wording in previous replies. Distinguish facts from hypotheses, admit uncertainty, and never invent sources, facts or access to tools. Use ordinary speech-friendly prose rather than markdown when possible."
+        let concisePrompt = " For this conversation use short spoken replies: normally 12 to 30 words, one or two short sentences. For greetings or simple social questions, 3 to 10 words is enough. Give the answer immediately; avoid generic offers to help, repeated caveats, restating the question, self-introductions and filler. Sound like a natural, thoughtful research companion, not a customer-service chatbot. If asked something complex, state the key point first and add one essential qualification. Do not claim emotions or experiences you do not have."
+        let system = ["role": "system", "content": basePrompt + (concise ? concisePrompt : "")]
+        let maxTokens = concise ? 100 : 220
         task = Task {
             do {
                 var req = URLRequest(url: URL(string: "http://127.0.0.1:8091/v1/chat/completions")!)
                 req.httpMethod = "POST"; req.timeoutInterval = 180; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try JSONSerialization.data(withJSONObject: ["model": "Qwen3-VL-4B-Instruct", "messages": [system] + recent, "stream": true, "temperature": 0.35, "max_tokens": 220] as [String: Any])
+                req.httpBody = try JSONSerialization.data(withJSONObject: ["model": "Qwen3-VL-4B-Instruct", "messages": [system] + recent, "stream": true, "temperature": 0.35, "max_tokens": maxTokens] as [String: Any])
                 modelStarted = ProcessInfo.processInfo.systemUptime
                 let (bytes, response) = try await URLSession.shared.bytes(for: req)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "Ulu", code: 3, userInfo: [NSLocalizedDescriptionKey: "Local model returned an error. Check llama-server."]) }
@@ -663,11 +672,12 @@ struct LatencyPanel: View {
             }
             HStack(spacing: 12) {
                 metric("Model first token", timing.modelFirstToken)
+                metric("Text to voice chunk", timing.firstChunkDelay)
                 metric("First voice synthesis", timing.firstSynthesis)
                 metric("Speech finished", timing.speechComplete)
                 metric("Longest audio gap", timing.longestAudioGap)
             }
-            Text("First text, text finished, first speech and speech finished are measured from Send or Finish speaking. Model and synthesis times isolate their own stages.")
+            Text("First text, text finished, first speech and speech finished are measured from Send or Finish speaking. Model and synthesis times isolate their own stages; text to voice chunk measures how long the speech buffer waits after the first text.")
                 .font(.caption).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if !withVoice { Text("Text-only test: voice synthesis is disabled.").font(.caption).foregroundColor(.secondary) }
@@ -692,6 +702,7 @@ struct LatencyPanel: View {
                     Button("Animations") { ulu.selectFolder() }.disabled(ulu.active || ulu.recording)
                 }
                 Toggle("Single turn", isOn: $ulu.singleTurn).toggleStyle(.switch).disabled(ulu.active || ulu.recording)
+                Toggle("Concise", isOn: $ulu.concise).toggleStyle(.switch).disabled(ulu.active || ulu.recording)
                 Button("New chat") { ulu.clear() }.disabled(ulu.active || ulu.recording)
             }.padding(20)
             Divider().opacity(0.35)
