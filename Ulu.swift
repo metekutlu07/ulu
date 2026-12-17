@@ -93,7 +93,7 @@ struct TurnTimings {
     @Published var singleTurn = true
     @Published var concise = true
     @Published var fastVoiceStart = true
-    @Published var voice = false {
+    @Published var voice = true {
         didSet { if voice && !oldValue { voiceWorker.warm() } }
     }
     @Published var timings = TurnTimings()
@@ -101,7 +101,8 @@ struct TurnTimings {
     private var modelStarted = ProcessInfo.processInfo.systemUptime
     private var lastAudioFinishedAt: Double?
     private var elapsed: Double { ProcessInfo.processInfo.systemUptime - turnStarted }
-    @Published var voiceName = "Michael" { didSet { UserDefaults.standard.set(voiceName, forKey: "uluVoiceName") } }
+    // Voice selection is temporarily hidden. Keep the existing voice worker support.
+    let voiceName = "Bella"
     @Published var folder: URL?
     @Published var active = false
     @Published var recording = false
@@ -126,7 +127,7 @@ struct TurnTimings {
     private var history: URL { dataDir.appendingPathComponent("benchmark-history.json") }
     override init() {
         super.init()
-        if let name = UserDefaults.standard.string(forKey: "uluVoiceName"), ["Michael", "Bella"].contains(name) { voiceName = name }
+        voiceWorker.warm()
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: history), let saved = try? JSONDecoder().decode([Message].self, from: data) { messages = saved }
         if let path = UserDefaults.standard.string(forKey: "animationFolder") { folder = URL(fileURLWithPath: path) }
@@ -315,7 +316,7 @@ struct TurnTimings {
             // keep the proven buffering thresholds to preserve continuity.
             let softLimit = firstChunkSent ? 20 : (fastVoiceStart ? 4 : 8)
             let hardLimit = firstChunkSent ? 30 : (fastVoiceStart ? 6 : 12)
-            let sentenceMinimum = fastVoiceStart ? 2 : 5
+            let sentenceMinimum = fastVoiceStart ? 3 : 5
             let clauseMinimum = firstChunkSent ? 9 : (fastVoiceStart ? 3 : 6)
             var cut: String.Index?
             if let end = sentences.first(where: { end in firstChunkSent || final || boundaries.filter({ $0 < end }).count >= sentenceMinimum }), boundaries.filter({ $0 < end }).count < hardLimit {
@@ -654,7 +655,7 @@ struct LatencyPanel: View {
 
     private func metric(_ label: String, _ seconds: Double?, emphasis: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(label).font(.caption).foregroundColor(.secondary)
+            Text(label).font(.system(size: 13)).foregroundColor(.secondary)
             Text(seconds.map { String(format: "%.2f s", $0) } ?? "—")
                 .font(.system(size: emphasis ? 24 : 17, weight: .medium, design: .monospaced))
                 .foregroundColor(emphasis ? Color(red: 0.78, green: 0.67, blue: 0.96) : .primary)
@@ -666,7 +667,7 @@ struct LatencyPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Response timing").font(.headline)
+                Text("Response timing").font(.system(size: 16, weight: .semibold))
                 Spacer()
                 if let words = timing.firstChunkWords { Text("First audio: \(words) words").font(.caption).foregroundColor(.secondary) }
                 if let words = timing.words { Text("\(words) words").font(.caption).foregroundColor(.secondary) }
@@ -725,9 +726,30 @@ struct LatencyPanel: View {
             LatencyPanel(timing: ulu.timings, withVoice: ulu.voice)
             Text(ulu.status).font(.system(size: 12, design: .monospaced)).foregroundColor(lavender).padding(.vertical, 8)
             Divider().opacity(0.35)
-            ScrollViewReader { proxy in ScrollView { VStack(alignment: .leading, spacing: 18) { ForEach(ulu.messages) { message in VStack(alignment: .leading, spacing: 6) { Text(message.role == "user" ? "Mete" : "Ulu").font(.caption).foregroundColor(message.role == "user" ? .secondary : lavender); Text(message.content.isEmpty ? "…" : message.content).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.id(message.id) }; Color.clear.frame(height: 1).id("bottom") }.padding(22) }.onChange(of: ulu.messages.last?.content ?? "") { _ in proxy.scrollTo("bottom", anchor: .bottom) } }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        ForEach(ulu.messages) { message in
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text(message.role == "user" ? "Mete" : "Ulu")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(message.role == "user" ? .secondary : lavender)
+                                Text(message.content.isEmpty ? "…" : message.content)
+                                    .font(.system(size: 19, weight: .regular))
+                                    .lineSpacing(5)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }.id(message.id)
+                        }
+                        Color.clear.frame(height: 1).id("bottom")
+                    }.padding(24)
+                }
+                .onChange(of: ulu.messages.last?.content ?? "") { _ in
+                    proxy.scrollTo("bottom", anchor: .bottom)
+                }
+            }
             Divider().opacity(0.35)
-            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Voice", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Toggle("Fast start", isOn: $ulu.fastVoiceStart).toggleStyle(.switch).disabled(!ulu.voice || ulu.active || ulu.recording); Picker("Voice", selection: $ulu.voiceName) { Text("Michael").tag("Michael"); Text("Bella").tag("Bella") }.labelsHidden().frame(width: 105).disabled(ulu.active || ulu.recording); Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
+            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).font(.system(size: 18)).controlSize(.large).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Sound", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Toggle("Fast start", isOn: $ulu.fastVoiceStart).toggleStyle(.switch).disabled(!ulu.voice || ulu.active || ulu.recording); Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
         }.frame(minWidth: 740, idealWidth: 900, minHeight: ulu.animationEnabled ? 900 : 520, idealHeight: ulu.animationEnabled ? 980 : 650).background(Color.black).preferredColorScheme(.dark)
             .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in if ulu.animationEnabled { ulu.idleTick() } }
     }
