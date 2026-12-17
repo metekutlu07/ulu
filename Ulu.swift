@@ -93,7 +93,7 @@ struct TurnTimings {
     @Published var animationEnabled = false
     @Published var singleTurn = true
     @Published var concise = true
-    @Published var fastVoiceStart = true
+    @Published var fastVoiceStart = false
     @Published var voice = true {
         didSet { if voice && !oldValue { voiceWorker.warm() } }
     }
@@ -253,7 +253,8 @@ struct TurnTimings {
         active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; queuedChunkCount = 0; voiceError = nil; phase = "thinking"; status = "Thinking…"
         let basePrompt = "You are Ulu, Mete Kutlu's research assistant. Answer the actual question directly, in clear, natural conversational English. Lead with the answer, then give relevant facts or reasoning. Be precise, analytical, grounded and concise; usually two or three sentences unless more detail is requested. Explain concepts plainly without adopting a poetic or philosophical persona. Do not use metaphors, lyrical language, anthropomorphism, cosmic speculation or decorative introductions unless explicitly requested. Do not force geology, crystals or Thinking Rocks into unrelated topics. Do not imitate poetic wording in previous replies. Distinguish facts from hypotheses, admit uncertainty, and never invent sources, facts or access to tools. Use ordinary speech-friendly prose rather than markdown when possible."
         let concisePrompt = " For this conversation use short spoken replies: normally 12 to 30 words, one or two short sentences. For greetings or simple social questions, 3 to 10 words is enough. Give the answer immediately; avoid generic offers to help, repeated caveats, restating the question, self-introductions and filler. Sound like a natural, thoughtful research companion, not a customer-service chatbot. If asked something complex, state the key point first and add one essential qualification. Do not claim emotions or experiences you do not have."
-        let system = ["role": "system", "content": basePrompt + (concise ? concisePrompt : "")]
+        let naturalSpeechPrompt = " For spoken delivery, prefer short self-contained sentences, with ordinary sentence-ending punctuation and natural syntax. Avoid long run-on sentences or list fragments. Do not divide a single idea into unnatural isolated phrases."
+        let system = ["role": "system", "content": basePrompt + (concise ? concisePrompt : "") + (voice && !fastVoiceStart ? naturalSpeechPrompt : "")]
         let maxTokens = concise ? 100 : 220
         task = Task {
             do {
@@ -304,7 +305,53 @@ struct TurnTimings {
     }
     // Prefer complete sentences or clauses. A substantial opening gives the local
     // synthesizer time to prepare upcoming audio before playback catches up.
+    // Identify complete spoken sentences, including punctuation before a
+    // closing quote. Avoid decimal points, common abbreviations and ellipses.
+    private func naturalSentenceEnds(_ text: String, final: Bool) -> [String.Index] {
+        let abbreviations: Set<String> = ["mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "u.s", "u.k", "fig", "no"]
+        return text.indices.compactMap { idx in
+            let mark = text[idx]
+            guard ".!?".contains(mark) else { return nil }
+            var end = text.index(after: idx)
+            if mark == "." {
+                if idx != text.startIndex, text[text.index(before: idx)] == "." { return nil }
+                if end < text.endIndex, text[end] == "." { return nil }
+                let previousWord = text[..<idx].split(whereSeparator: { $0.isWhitespace }).last.map(String.init) ?? ""
+                if abbreviations.contains(previousWord.lowercased()) { return nil }
+                if previousWord.count == 1, previousWord.first?.isLetter == true { return nil }
+            }
+            // Only the last mark of a punctuation cluster ends the sentence.
+            if end < text.endIndex, ".!?".contains(text[end]) { return nil }
+            while end < text.endIndex, "”’\"')]}".contains(text[end]) { end = text.index(after: end) }
+            if end == text.endIndex { return final ? end : nil }
+            return text[end].isWhitespace ? end : nil
+        }
+    }
+
+    private func flushNaturalSpeech(final: Bool) {
+        while !spokenBuffer.isEmpty {
+            let buffer = spokenBuffer
+            let ends = naturalSentenceEnds(buffer, final: final)
+            var cut = ends.first
+            // An opening sentence of one to three words can sound isolated.
+            // If another complete sentence is available, speak them together.
+            if !firstChunkSent, let first = cut,
+               buffer[..<first].split(whereSeparator: { $0.isWhitespace }).count < 4 {
+                if ends.count > 1 { cut = ends[1] }
+                else { cut = final ? buffer.endIndex : nil }
+            }
+            if cut == nil && final { cut = buffer.endIndex }
+            guard let end = cut else { return }
+            let part = String(buffer[..<end])
+            spokenBuffer = String(buffer[end...])
+            if !part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                speak(part); firstChunkSent = true; queuedChunkCount += 1
+            }
+        }
+    }
+
     private func flushSpeech(final: Bool) {
+        if !fastVoiceStart { flushNaturalSpeech(final: final); return }
         while !spokenBuffer.isEmpty {
             let buffer = spokenBuffer
             let boundaries = buffer.indices.filter { idx in
@@ -765,7 +812,7 @@ struct LatencyPanel: View {
                 }
             }
             Divider().opacity(0.35)
-            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).font(.system(size: 18)).controlSize(.large).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Sound", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Toggle("Fast start", isOn: $ulu.fastVoiceStart).toggleStyle(.switch).disabled(!ulu.voice || ulu.active || ulu.recording); Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
+            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).font(.system(size: 18)).controlSize(.large).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Sound", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Toggle("Fast start", isOn: $ulu.fastVoiceStart).toggleStyle(.switch).disabled(!ulu.voice || ulu.active || ulu.recording); if ulu.voice && !ulu.fastVoiceStart { Text("Natural phrasing").font(.caption).foregroundColor(.secondary) }; Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
         }.frame(minWidth: 740, idealWidth: 900, minHeight: ulu.animationEnabled ? 900 : 520, idealHeight: ulu.animationEnabled ? 980 : 650).background(Color.black).preferredColorScheme(.dark)
             .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in if ulu.animationEnabled { ulu.idleTick() } }
     }
