@@ -59,6 +59,7 @@ struct TurnTimings {
     var firstChunkQueued: Double?
     var firstWavReady: Double?
     var longestAudioGap: Double?
+    var firstChunkWords: Int?
     var words: Int?
     var stopped = false
 
@@ -91,6 +92,7 @@ struct TurnTimings {
     @Published var animationEnabled = false
     @Published var singleTurn = true
     @Published var concise = true
+    @Published var fastVoiceStart = true
     @Published var voice = false {
         didSet { if voice && !oldValue { voiceWorker.warm() } }
     }
@@ -309,10 +311,14 @@ struct TurnTimings {
                 let next = buffer.index(after: idx)
                 return ".!?\n".contains(buffer[idx]) && (next == buffer.endIndex ? final : buffer[next].isWhitespace)
             }
-            let softLimit = firstChunkSent ? 20 : 8
-            let hardLimit = firstChunkSent ? 30 : 12
+            // Test earlier first-phrase synthesis only; subsequent chunks
+            // keep the proven buffering thresholds to preserve continuity.
+            let softLimit = firstChunkSent ? 20 : (fastVoiceStart ? 4 : 8)
+            let hardLimit = firstChunkSent ? 30 : (fastVoiceStart ? 6 : 12)
+            let sentenceMinimum = fastVoiceStart ? 2 : 5
+            let clauseMinimum = firstChunkSent ? 9 : (fastVoiceStart ? 3 : 6)
             var cut: String.Index?
-            if let end = sentences.first(where: { end in firstChunkSent || final || boundaries.filter({ $0 < end }).count >= 5 }), boundaries.filter({ $0 < end }).count < hardLimit {
+            if let end = sentences.first(where: { end in firstChunkSent || final || boundaries.filter({ $0 < end }).count >= sentenceMinimum }), boundaries.filter({ $0 < end }).count < hardLimit {
                 cut = buffer.index(after: end)
             } else if boundaries.count >= softLimit {
                 let maxIndex = boundaries[min(boundaries.count, hardLimit) - 1]
@@ -320,7 +326,7 @@ struct TurnTimings {
                     guard idx < maxIndex, ",;:".contains(buffer[idx]) else { return false }
                     let next = buffer.index(after: idx)
                     return next < buffer.endIndex && buffer[next].isWhitespace &&
-                        boundaries.filter({ $0 < idx }).count >= (firstChunkSent ? 9 : 6)
+                        boundaries.filter({ $0 < idx }).count >= clauseMinimum
                 }) { cut = buffer.index(after: clause) }
                 else if boundaries.count >= hardLimit { cut = buffer.index(after: boundaries[hardLimit - 1]) }
             }
@@ -353,6 +359,7 @@ struct TurnTimings {
                       sentence.split(whereSeparator: { $0.isWhitespace }).count + next.split(whereSeparator: { $0.isWhitespace }).count <= 26 {
                     sentence += " " + pendingSpeech.removeFirst()
                 }
+                if timings.firstChunkWords == nil { timings.firstChunkWords = sentence.split(whereSeparator: { $0.isWhitespace }).count }
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent("ulu-voice-\(UUID().uuidString).wav")
                 do {
                     if audioPlayer?.isPlaying != true && phase != "speaking" { status = "Preparing voice…" }
@@ -661,6 +668,7 @@ struct LatencyPanel: View {
             HStack {
                 Text("Response timing").font(.headline)
                 Spacer()
+                if let words = timing.firstChunkWords { Text("First audio: \(words) words").font(.caption).foregroundColor(.secondary) }
                 if let words = timing.words { Text("\(words) words").font(.caption).foregroundColor(.secondary) }
                 if timing.stopped { Text("Stopped").font(.caption).foregroundColor(.secondary) }
             }
@@ -719,7 +727,7 @@ struct LatencyPanel: View {
             Divider().opacity(0.35)
             ScrollViewReader { proxy in ScrollView { VStack(alignment: .leading, spacing: 18) { ForEach(ulu.messages) { message in VStack(alignment: .leading, spacing: 6) { Text(message.role == "user" ? "Mete" : "Ulu").font(.caption).foregroundColor(message.role == "user" ? .secondary : lavender); Text(message.content.isEmpty ? "…" : message.content).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }.id(message.id) }; Color.clear.frame(height: 1).id("bottom") }.padding(22) }.onChange(of: ulu.messages.last?.content ?? "") { _ in proxy.scrollTo("bottom", anchor: .bottom) } }
             Divider().opacity(0.35)
-            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Voice", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Picker("Voice", selection: $ulu.voiceName) { Text("Michael").tag("Michael"); Text("Bella").tag("Bella") }.labelsHidden().frame(width: 105).disabled(ulu.active || ulu.recording); Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
+            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Voice", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Toggle("Fast start", isOn: $ulu.fastVoiceStart).toggleStyle(.switch).disabled(!ulu.voice || ulu.active || ulu.recording); Picker("Voice", selection: $ulu.voiceName) { Text("Michael").tag("Michael"); Text("Bella").tag("Bella") }.labelsHidden().frame(width: 105).disabled(ulu.active || ulu.recording); Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
         }.frame(minWidth: 740, idealWidth: 900, minHeight: ulu.animationEnabled ? 900 : 520, idealHeight: ulu.animationEnabled ? 980 : 650).background(Color.black).preferredColorScheme(.dark)
             .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in if ulu.animationEnabled { ulu.idleTick() } }
     }
