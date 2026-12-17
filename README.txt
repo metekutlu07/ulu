@@ -1,9 +1,21 @@
-Ulu 0.5 — expressive animation cycle and early speech
+Ulu 0.6 - fluid local conversation (test build)
 
-Quit Ulu (Cmd+Q). In Terminal type bash followed by a space and drag install-ulu.command into the window, then press Enter. No new dependencies. Keep your local llama-server running.
+Quit Ulu (Cmd+Q). In Terminal type bash followed by a space and drag install-ulu.command into the window, then press Enter. No new dependencies. Keep your local llama-server running on port 8091. The installer targets Intel macOS 13 or later and replaces the existing app only after successful compilation. Your saved conversation, animation folder, and voice preference are retained.
 
-Animation: a single persistent AVQueuePlayer queues the next video instead of removing/recreating the player during each state change. Current clips are allowed to finish before the next starts. A hello/greeting (or emergence) video plays once when Ulu opens or when its animation folder is selected. If idle, the next variation starts after roughly 15 seconds, with bored/bold/lying first, then other non-core clips in the selected folder about every 22 seconds. Core idle/listening/thinking/speaking clips are reserved for their corresponding states. The controller recognizes common clip names. This is clip sequencing, not lip sync; transitions can be delayed by the remaining length of a clip, and a mismatch between first/last video frames or decoding delay may still be visible.
+Models: Qwen3-VL-4B-Instruct (requested from local llama-server), Whisper Base English (ggml-base.en.bin), and Kokoro v1.0 ONNX (Michael / Bella). The actual loaded language-model weights depend on your llama-server configuration.
 
-Speech: the first chunk is submitted after four completed words or an earlier full stop. Later chunks are rendered concurrently with playback. Shorter openings can slightly change phrasing/intonation, and perceived startup speed still depends on CPU synthesis time. Previous voice choices, name pronunciation, large figure and locally stored conversations remain.
+Changes:
+- Direct, clear research-assistant responses; lower sampling temperature, concise answers, and no unsolicited poetic framing. Existing chat history is retained.
+- Streamed text updates are batched to reduce SwiftUI work. Speech prioritizes complete sentences or clauses, avoiding the previous four-word opening. Synthesis remains concurrent with playback. Tiny pending fragments can be merged, and very short gaps no longer trigger a different animation.
+- Two persistent player layers prepare the next clip underneath the visible clip. The layer swap waits for the next clip to be ready and sought to its first frame. Idle variations play through; interactive states can switch sooner. If a clip cannot load, the controller attempts the idle fallback without deliberately blanking the visible layer.
+- Animation folder contents are cached until the folder is selected again.
+- Timing logs include transcription, first model token, first audible playback and audio gaps over 250 ms. Use Console.app (filter "Ulu latency") or Terminal: log stream --predicate 'process == "Ulu"' --level info
 
-Source and scripts validated structurally here; macOS compilation and actual visual/audio behavior still need testing on your Mac.
+Mac test checklist:
+1. Start llama-server, launch Ulu, select animations and wait for bored to idle. Confirm no black flashes or disappearing figure.
+2. Ask several short and long questions by typing and speaking. Confirm natural speech, analytical content, and no repeated animation changes in brief gaps.
+3. Stop during speech, then send another message. Check the character remains visible and the old reply does not continue.
+4. Compare the latency logs on first and subsequent requests. If Kokoro is slower than real-time, further model or hardware tuning may be required.
+5. Check the clips' first/last frames if there are still visible pose or framing jumps. This is clip sequencing, not lip sync.
+
+This build has not yet been compiled or run on macOS. Actual latency, video continuity and model behavior require testing on the target Mac.

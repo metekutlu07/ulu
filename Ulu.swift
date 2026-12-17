@@ -3,6 +3,7 @@ import AppKit
 import AVFoundation
 import AVKit
 import Combine
+import QuartzCore
 
 struct Message: Codable, Identifiable {
     var id = UUID(); var role: String; var content: String
@@ -60,6 +61,7 @@ final class VoiceWorker {
     @Published private var idleVariationID = UUID()
     private var nextVariationAt = Date().addingTimeInterval(12)
     private var variationIndex = 0
+    private var cachedVideos: [URL] = []
     @Published var status = "Ready"
     @Published var voice = true
     @Published var voiceName = "Michael" { didSet { UserDefaults.standard.set(voiceName, forKey: "uluVoiceName") } }
@@ -74,6 +76,9 @@ final class VoiceWorker {
     private var renderTask: Task<Void, Never>?
     private var readyAudio: [URL] = []
     private var firstChunkSent = false
+    private var speechGapTask: Task<Void, Never>?
+    private var replyStartedAt = Date()
+    private var lastAudioEndedAt: Date?
     private var speechBusy: Bool { speechTask != nil || renderTask != nil || !readyAudio.isEmpty || !pendingSpeech.isEmpty }
     private var audioPlayer: AVAudioPlayer?
     private var pendingSpeech: [String] = []
@@ -89,13 +94,13 @@ final class VoiceWorker {
         if let name = UserDefaults.standard.string(forKey: "uluVoiceName"), ["Michael", "Bella"].contains(name) { voiceName = name }
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: history), let saved = try? JSONDecoder().decode([Message].self, from: data) { messages = saved }
-        if let path = UserDefaults.standard.string(forKey: "animationFolder") { folder = URL(fileURLWithPath: path); greet() }
+        if let path = UserDefaults.standard.string(forKey: "animationFolder") { folder = URL(fileURLWithPath: path); refreshVideos(); greet() }
     }
     func save() { if let data = try? JSONEncoder().encode(messages) { try? data.write(to: history, options: .atomic) } }
     func clear() { guard !active && !recording else { return }; messages = []; save(); status = "New conversation" }
     func selectFolder() {
         let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false; panel.prompt = "Choose animation folder"
-        if panel.runModal() == .OK, let url = panel.url { folder = url; UserDefaults.standard.set(url.path, forKey: "animationFolder"); variationIndex = 0; greet() }
+        if panel.runModal() == .OK, let url = panel.url { folder = url; UserDefaults.standard.set(url.path, forKey: "animationFolder"); variationIndex = 0; refreshVideos(); greet() }
     }
     private let animationAliases: [String: [String]] = [
         "speaking": ["speaking", "talking", "speak", "speech", "lip-sync", "lip_sync", "lipsync", "talk"],
@@ -103,11 +108,12 @@ final class VoiceWorker {
         "hello": ["hello", "greeting", "greet", "waving", "wave", "hi", "salute"],
         "bored": ["bored", "boredom", "bold", "lying", "laying", "lying-down"]
     ]
-    private func videoFiles() -> [URL] {
-        guard let folder = folder else { return [] }
+    private func refreshVideos() {
+        guard let folder = folder else { cachedVideos = []; return }
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-        return files.filter { ["mp4", "mov", "m4v"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        cachedVideos = files.filter { ["mp4", "mov", "m4v"].contains($0.pathExtension.lowercased()) }.sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
+    private func videoFiles() -> [URL] { cachedVideos }
     private func matches(_ url: URL, state: String) -> Bool {
         let name = url.deletingPathExtension().lastPathComponent.lowercased()
         let aliases = animationAliases[state] ?? [state]
@@ -139,10 +145,10 @@ final class VoiceWorker {
     func animationPlan() -> AnimationPlan? {
         let idle = animation(for: "idle") ?? videoFiles().first
         if phase == "idle", let variation = idleVariation, variation != idle {
-            return AnimationPlan(url: variation, fallback: idle, oneShot: idleVariationID)
+            return AnimationPlan(url: variation, fallback: idle, oneShot: idleVariationID, phase: phase)
         }
         guard let url = animation(for: phase) ?? idle else { return nil }
-        return AnimationPlan(url: url, fallback: idle, oneShot: nil)
+        return AnimationPlan(url: url, fallback: idle, oneShot: nil, phase: phase)
     }
     var animationNotice: String? {
         if phase == "speaking", folder != nil, animation(for: "speaking") == nil { return "Speaking animation not found. Use speaking.mp4 or talking.mp4." }
@@ -165,6 +171,7 @@ final class VoiceWorker {
     func stopRecording() {
         guard recording, let file = wav else { return }
         recorder?.stop(); recorder = nil; recording = false; active = true; phase = "thinking"; status = "Transcribing locally…"
+        let transcriptionStarted = Date()
         let whisper = home.appendingPathComponent("ulu-whisper/build/bin/whisper-cli")
         let model = home.appendingPathComponent("ulu-whisper/models/ggml-base.en.bin")
         Task {
@@ -177,6 +184,7 @@ final class VoiceWorker {
                     guard p.terminationStatus == 0 else { throw NSError(domain: "Ulu", code: 2, userInfo: [NSLocalizedDescriptionKey: "Whisper could not transcribe the recording."]) }
                     return try String(contentsOfFile: file.path + ".txt", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
                 }.value
+                NSLog("Ulu latency: transcription %.2fs", Date().timeIntervalSince(transcriptionStarted))
                 active = false; draft = text
                 if text.isEmpty { phase = "idle"; status = "No speech detected" } else { send() }
             } catch { active = false; phase = "idle"; status = error.localizedDescription }
@@ -189,22 +197,40 @@ final class VoiceWorker {
         let recent = Array(messages.suffix(10)).map { ["role": $0.role, "content": String($0.content.prefix(1800))] }
         messages.append(Message(role: "assistant", content: "")); let index = messages.count - 1
         active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; voiceError = nil; phase = "thinking"; status = "Thinking…"
-        let system = ["role": "system", "content": "You are Ulu, an AI research companion for Mete Kutlu's Thinking Rocks artistic research project. Speak naturally in concise conversational English, usually two or three sentences. Be curious and thoughtful. Separate observations from speculation and acknowledge uncertainty. Do not claim access to files or tools you have not been given."]
+        replyStartedAt = Date(); lastAudioEndedAt = nil
+        let system = ["role": "system", "content": "You are Ulu, Mete Kutlu's research assistant. Answer the actual question directly, in clear, natural conversational English. Lead with the answer, then give relevant facts or reasoning. Be precise, analytical, grounded and concise; usually two or three sentences unless more detail is requested. Explain concepts plainly without adopting a poetic or philosophical persona. Do not use metaphors, lyrical language, anthropomorphism, cosmic speculation or decorative introductions unless explicitly requested. Do not force geology, crystals or Thinking Rocks into unrelated topics. Do not imitate poetic wording in previous replies. Distinguish facts from hypotheses, admit uncertainty, and never invent sources, facts or access to tools. Use ordinary speech-friendly prose rather than markdown when possible."]
         task = Task {
             do {
                 var req = URLRequest(url: URL(string: "http://127.0.0.1:8091/v1/chat/completions")!)
                 req.httpMethod = "POST"; req.timeoutInterval = 180; req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try JSONSerialization.data(withJSONObject: ["model": "Qwen3-VL-4B-Instruct", "messages": [system] + recent, "stream": true, "temperature": 0.65, "max_tokens": 350])
+                req.httpBody = try JSONSerialization.data(withJSONObject: ["model": "Qwen3-VL-4B-Instruct", "messages": [system] + recent, "stream": true, "temperature": 0.35, "max_tokens": 220])
                 let (bytes, response) = try await URLSession.shared.bytes(for: req)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw NSError(domain: "Ulu", code: 3, userInfo: [NSLocalizedDescriptionKey: "Local model returned an error. Check llama-server."]) }
+                var receivedFirstToken = false
+                var displayedReply = ""
+                var lastUIUpdate = Date.distantPast
                 for try await line in bytes.lines {
                     try Task.checkCancellation()
                     guard line.hasPrefix("data:") else { continue }
                     let value = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                     if value == "[DONE]" { break }
                     guard let obj = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any], let choices = obj["choices"] as? [[String: Any]], let delta = choices.first?["delta"] as? [String: Any], let token = delta["content"] as? String else { continue }
-                    messages[index].content += token; if voice { spokenBuffer += token; flushSpeech(final: false) }; if voiceError == nil { status = audioPlayer?.isPlaying == true ? "Speaking · \(voiceName)" : (speechBusy ? "Preparing voice…" : "Responding…") }
+                    if !receivedFirstToken {
+                        receivedFirstToken = true
+                        NSLog("Ulu latency: first model token %.2fs", Date().timeIntervalSince(replyStartedAt))
+                    }
+                    displayedReply += token
+                    // Limit SwiftUI layout work without delaying the speech pipeline.
+                    if Date().timeIntervalSince(lastUIUpdate) >= 0.04 {
+                        messages[index].content = displayedReply; lastUIUpdate = Date()
+                    }
+                    if voice { spokenBuffer += token; flushSpeech(final: false) }
+                    if voiceError == nil && audioPlayer?.isPlaying != true && phase != "speaking" {
+                        let nextStatus = speechBusy ? "Preparing voice…" : "Responding…"
+                        if status != nextStatus { status = nextStatus }
+                    }
                 }
+                messages[index].content = displayedReply
                 if voice { flushSpeech(final: true) }; generationDone = true; save()
                 if !speechBusy { finish() }
             } catch {
@@ -214,27 +240,40 @@ final class VoiceWorker {
             }
         }
     }
-    // Start the first sentence quickly; group later sentences to preserve phrasing.
+    // Prefer complete sentences or clauses. A substantial opening gives the local
+    // synthesizer time to prepare upcoming audio before playback catches up.
     private func flushSpeech(final: Bool) {
         while !spokenBuffer.isEmpty {
-            let ends = spokenBuffer.indices.filter { ".!?\n;:,".contains(spokenBuffer[$0]) }
-            // A complete word needs a following separator; don't split an unfinished streamed token.
-            let boundaries = spokenBuffer.indices.filter { idx in
-                spokenBuffer[idx].isWhitespace && idx != spokenBuffer.startIndex && !spokenBuffer[spokenBuffer.index(before: idx)].isWhitespace
+            let buffer = spokenBuffer
+            let boundaries = buffer.indices.filter { idx in
+                buffer[idx].isWhitespace && idx != buffer.startIndex && !buffer[buffer.index(before: idx)].isWhitespace
             }
-            var cut: String.Index? = nil
-            let wordLimit = firstChunkSent ? 15 : 4
-            if boundaries.count >= wordLimit {
-                let wordCut = spokenBuffer.index(after: boundaries[wordLimit - 1])
-                // Prefer a nearby punctuation boundary where possible, otherwise start after four words.
-                if let p = ends.last(where: { $0 < wordCut && spokenBuffer[..<$0].split(whereSeparator: { $0.isWhitespace }).count >= (firstChunkSent ? 5 : 2) }) { cut = spokenBuffer.index(after: p) }
-                else { cut = wordCut }
-            } else if let p = ends.first(where: { ".!?\n".contains(spokenBuffer[$0]) }) {
-                cut = spokenBuffer.index(after: p)
-            } else if final { cut = spokenBuffer.endIndex }
-            guard let cut = cut else { break }
-            let part = String(spokenBuffer[..<cut]); spokenBuffer = String(spokenBuffer[cut...])
-            if !part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { speak(part); firstChunkSent = true }
+            let sentences = buffer.indices.filter { idx in
+                let next = buffer.index(after: idx)
+                return ".!?\n".contains(buffer[idx]) && (next == buffer.endIndex ? final : buffer[next].isWhitespace)
+            }
+            let softLimit = firstChunkSent ? 20 : 8
+            let hardLimit = firstChunkSent ? 30 : 12
+            var cut: String.Index?
+            if let end = sentences.first(where: { end in firstChunkSent || final || boundaries.filter({ $0 < end }).count >= 5 }), boundaries.filter({ $0 < end }).count < hardLimit {
+                cut = buffer.index(after: end)
+            } else if boundaries.count >= softLimit {
+                let maxIndex = boundaries[min(boundaries.count, hardLimit) - 1]
+                if let clause = buffer.indices.last(where: { idx in
+                    guard idx < maxIndex, ",;:".contains(buffer[idx]) else { return false }
+                    let next = buffer.index(after: idx)
+                    return next < buffer.endIndex && buffer[next].isWhitespace &&
+                        boundaries.filter({ $0 < idx }).count >= (firstChunkSent ? 9 : 6)
+                }) { cut = buffer.index(after: clause) }
+                else if boundaries.count >= hardLimit { cut = buffer.index(after: boundaries[hardLimit - 1]) }
+            }
+            if cut == nil && final { cut = buffer.endIndex }
+            guard let end = cut else { break }
+            let part = String(buffer[..<end])
+            spokenBuffer = String(buffer[end...])
+            if !part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                speak(part); firstChunkSent = true
+            }
         }
     }
     private func speak(_ text: String) {
@@ -249,10 +288,16 @@ final class VoiceWorker {
         let session = voiceSession
         renderTask = Task {
             while !pendingSpeech.isEmpty && !Task.isCancelled && session == voiceSession {
-                let sentence = pendingSpeech.removeFirst()
+                var sentence = pendingSpeech.removeFirst()
+                // Combine already available short fragments, but keep playback
+                // pipelined rather than waiting for the entire answer.
+                while let next = pendingSpeech.first,
+                      sentence.split(whereSeparator: { $0.isWhitespace }).count + next.split(whereSeparator: { $0.isWhitespace }).count <= 26 {
+                    sentence += " " + pendingSpeech.removeFirst()
+                }
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent("ulu-voice-\(UUID().uuidString).wav")
                 do {
-                    if audioPlayer?.isPlaying != true { status = "Preparing voice…" }
+                    if audioPlayer?.isPlaying != true && phase != "speaking" { status = "Preparing voice…" }
                     try await voiceWorker.synthesize(sentence, voice: voiceName == "Bella" ? "af_bella" : "am_michael", to: file)
                     guard session == voiceSession, !Task.isCancelled else { try? FileManager.default.removeItem(at: file); return }
                     readyAudio.append(file)
@@ -279,13 +324,19 @@ final class VoiceWorker {
                     let player = try AVAudioPlayer(contentsOf: file)
                     audioPlayer = player; player.prepareToPlay()
                     guard player.play() else { throw NSError(domain: "Michael", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not play audio"]) }
+                    speechGapTask?.cancel(); speechGapTask = nil
+                    if let ended = lastAudioEndedAt {
+                        let gap = Date().timeIntervalSince(ended)
+                        if gap > 0.25 { NSLog("Ulu latency: audio underrun %.2fs", gap) }
+                    } else { NSLog("Ulu latency: first audio %.2fs", Date().timeIntervalSince(replyStartedAt)) }
                     phase = "speaking"; status = "Speaking · \(voiceName)"
                     while player.isPlaying { try await Task.sleep(nanoseconds: 20_000_000) }
-                    audioPlayer = nil
+                    audioPlayer = nil; lastAudioEndedAt = Date()
                 } catch {
                     guard session == voiceSession, !Task.isCancelled else { return }
                     audioPlayer = nil
-                    voiceError = voiceName + ": " + error.localizedDescription; status = voiceError!; break
+                    voiceError = voiceName + ": " + error.localizedDescription; status = voiceError!
+                    stopVoice(); settleSpeech(); return
                 }
             }
             guard session == voiceSession else { return }
@@ -296,15 +347,27 @@ final class VoiceWorker {
     }
     private func settleSpeech() {
         if !speechBusy && generationDone { finish() }
-        else if audioPlayer?.isPlaying != true { phase = "thinking"; if voiceError == nil { status = speechBusy ? "Preparing voice…" : "Responding…" } }
+        else if audioPlayer?.isPlaying != true {
+            // Do not flip the animation during normal gaps between audio files.
+            guard speechGapTask == nil else { return }
+            let session = voiceSession
+            speechGapTask = Task {
+                try? await Task.sleep(nanoseconds: 650_000_000)
+                guard !Task.isCancelled, session == voiceSession else { return }
+                speechGapTask = nil
+                guard audioPlayer?.isPlaying != true, active else { return }
+                phase = "thinking"
+                if voiceError == nil { status = speechBusy ? "Preparing voice…" : "Responding…" }
+            }
+        }
     }
     private func stopVoice() {
-        voiceSession = UUID(); speechTask?.cancel(); speechTask = nil; renderTask?.cancel(); renderTask = nil
+        voiceSession = UUID(); speechGapTask?.cancel(); speechGapTask = nil; speechTask?.cancel(); speechTask = nil; renderTask?.cancel(); renderTask = nil
         audioPlayer?.stop(); audioPlayer = nil
         for file in readyAudio { try? FileManager.default.removeItem(at: file) }
         readyAudio.removeAll(); pendingSpeech.removeAll(); spokenBuffer = ""
     }
-    private func finish() { active = false; phase = "idle"; status = voiceError ?? "Ready · \(voiceName)" }
+    private func finish() { speechGapTask?.cancel(); speechGapTask = nil; active = false; phase = "idle"; status = voiceError ?? "Ready · \(voiceName)" }
     func stop() {
         guard status != "Transcribing locally…" else { return }
         if generationDone { stopVoice(); finish(); return }
@@ -316,56 +379,184 @@ struct AnimationPlan: Equatable {
     let url: URL
     let fallback: URL?
     let oneShot: UUID?
+    let phase: String
 }
 
-// Keep one player and one view throughout all animation changes. AVQueuePlayer
-// advances across pre-enqueued items, never replacing the current clip mid-play.
-struct LoopVideo: NSViewRepresentable {
+// Two persistent video surfaces. The visible player is never cleared to load
+// another clip; the next player is prepared underneath it and promoted only
+// after its video layer can display a decoded frame.
+final class AnimationView: NSView {
+    let surfaces = [AVPlayerLayer(), AVPlayerLayer()]
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        for surface in surfaces {
+            surface.backgroundColor = NSColor.black.cgColor
+            surface.videoGravity = .resizeAspect
+            layer?.addSublayer(surface)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+    override func layout() {
+        super.layout()
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for surface in surfaces { surface.frame = bounds }
+        CATransaction.commit()
+    }
+    func reveal(_ index: Int) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        for i in surfaces.indices { surfaces[i].zPosition = i == index ? 1 : 0 }
+        CATransaction.commit()
+    }
+}
+
+@MainActor struct LoopVideo: NSViewRepresentable {
     let plan: AnimationPlan
-    final class Coordinator {
-        let player = AVQueuePlayer()
+    @MainActor final class Coordinator {
+        private let players = [AVPlayer(), AVPlayer()]
+        private weak var view: AnimationView?
+        private var front: Int?
         private var desired: AnimationPlan?
         private var consumed: UUID?
-        private var observation: NSKeyValueObservation?
+        private var currentEnded = false
+        private var urgent = false
         private var closed = false
-        init() {
-            player.isMuted = true; player.actionAtItemEnd = .advance
-            observation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
-                DispatchQueue.main.async { self?.refill() }
+        private var loaded: [URL?] = [nil, nil]
+        private var prepared = [false, false]
+        private var observations: [NSKeyValueObservation] = []
+        private var itemObservations: [NSKeyValueObservation?] = [nil, nil]
+        private var endObservers: [NSObjectProtocol?] = [nil, nil]
+        private var failedURLs = Set<URL>()
+
+        func attach(_ view: AnimationView) {
+            self.view = view
+            for i in players.indices {
+                players[i].isMuted = true
+                players[i].actionAtItemEnd = .pause
+                players[i].automaticallyWaitsToMinimizeStalling = false
+                view.surfaces[i].player = players[i]
+                observations.append(view.surfaces[i].observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in
+                    DispatchQueue.main.async { self?.advanceIfReady() }
+                })
             }
         }
-        private func url(_ item: AVPlayerItem?) -> URL? { (item?.asset as? AVURLAsset)?.url }
+
         func setPlan(_ plan: AnimationPlan) {
-            guard desired != plan else { return }
-            desired = plan; consumed = nil; refill()
+            guard !closed, desired != plan else { return }
+            // Interactive state changes should not wait out a long idle/bored clip.
+            // Idle variations and same-state loops still finish naturally.
+            if let previous = desired, previous.phase != plan.phase { urgent = true }
+            if desired?.oneShot != plan.oneShot { consumed = nil }
+            desired = plan
+            failedURLs.removeAll()
+            prepareNext()
         }
-        private func refill() {
-            guard !closed, let desired = desired else { return }
-            let current = player.currentItem
-            if let once = desired.oneShot, url(current) == desired.url { consumed = once }
-            let nextURL = (desired.oneShot != nil && consumed == desired.oneShot) ? (desired.fallback ?? desired.url) : desired.url
-            if current == nil {
-                let item = AVPlayerItem(url: nextURL)
-                if player.canInsert(item, after: nil) { player.insert(item, after: nil) }
-                player.play()
-                return
+
+        private func targetURL() -> URL? {
+            guard let plan = desired else { return nil }
+            let target = (plan.oneShot != nil && consumed == plan.oneShot) ? (plan.fallback ?? plan.url) : plan.url
+            if !failedURLs.contains(target) { return target }
+            if let fallback = plan.fallback, !failedURLs.contains(fallback) { return fallback }
+            return nil
+        }
+
+        private func standbyIndex() -> Int { front == 0 ? 1 : 0 }
+
+        private func prepareNext() {
+            guard !closed, let url = targetURL() else { return }
+            let i = standbyIndex()
+            // If we returned to the already visible state, let that clip finish.
+            if let front = front, loaded[front] == url, !currentEnded { urgent = false }
+            if loaded[i] != url || players[i].currentItem == nil {
+                load(url, into: i)
             }
-            let rest = player.items().filter { $0 !== current }
-            if rest.count == 1, url(rest[0]) == nextURL { return }
-            // Only amend the preloaded next item, not the item currently playing.
-            for item in rest { player.remove(item) }
-            let next = AVPlayerItem(url: nextURL)
-            if player.canInsert(next, after: current) { player.insert(next, after: current) }
+            advanceIfReady()
         }
-        func close() { closed = true; observation?.invalidate(); observation = nil; player.pause(); player.removeAllItems() }
+
+        private func load(_ url: URL, into i: Int) {
+            let player = players[i]
+            player.pause()
+            prepared[i] = false
+            itemObservations[i]?.invalidate(); itemObservations[i] = nil
+            if let observer = endObservers[i] { NotificationCenter.default.removeObserver(observer) }
+            endObservers[i] = nil
+            player.replaceCurrentItem(with: nil)
+            loaded[i] = url
+            let item = AVPlayerItem(url: url)
+            player.replaceCurrentItem(with: item)
+            endObservers[i] = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self, weak item] _ in
+                DispatchQueue.main.async {
+                    guard let self = self, let item = item, self.players[i].currentItem === item, self.front == i else { return }
+                    self.currentEnded = true
+                    self.advanceIfReady()
+                }
+            }
+            itemObservations[i] = item.observe(\.status, options: [.initial, .new]) { [weak self, weak item] _, _ in
+                DispatchQueue.main.async {
+                    guard let self = self, let item = item, !self.closed, self.players[i].currentItem === item else { return }
+                    if item.status == .failed {
+                        self.failedURLs.insert(url)
+                        if self.front == i { self.currentEnded = true }
+                        NSLog("Ulu animation failed: %@", url.lastPathComponent)
+                        self.prepareNext()
+                        return
+                    }
+                    guard item.status == .readyToPlay, self.front != i else { return }
+                    // Seek explicitly so the paused standby surface decodes frame zero.
+                    self.players[i].seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+                        DispatchQueue.main.async {
+                            guard let self = self, let item = item, !self.closed, self.players[i].currentItem === item else { return }
+                            self.prepared[i] = true
+                            if self.view?.surfaces[i].isReadyForDisplay != true, self.players[i].status == .readyToPlay {
+                                self.players[i].preroll(atRate: 1) { [weak self] _ in
+                                    DispatchQueue.main.async { self?.advanceIfReady() }
+                                }
+                            }
+                            self.advanceIfReady()
+                        }
+                    }
+                }
+            }
+        }
+
+        private func advanceIfReady() {
+            guard !closed, let view = view, let url = targetURL() else { return }
+            let i = standbyIndex()
+            guard loaded[i] == url, prepared[i], players[i].currentItem?.status == .readyToPlay,
+                  view.surfaces[i].isReadyForDisplay else { return }
+            guard front == nil || currentEnded || urgent else { return }
+            if let old = front { players[old].pause() }
+            // Atomic z-order change, without clearing or fading the visible frame.
+            view.reveal(i)
+            front = i; currentEnded = false; urgent = false
+            if let plan = desired, url == plan.url, let once = plan.oneShot { consumed = once }
+            players[i].play()
+            // The old surface is now behind the new one and safe to reload.
+            let previous = standbyIndex()
+            loaded[previous] = nil
+            prepareNext()
+        }
+
+        func close() {
+            closed = true
+            observations.forEach { $0.invalidate() }; observations.removeAll()
+            itemObservations.forEach { $0?.invalidate() }
+            for observer in endObservers { if let observer = observer { NotificationCenter.default.removeObserver(observer) } }
+            for player in players { player.pause(); player.replaceCurrentItem(with: nil) }
+            view = nil
+        }
     }
+
     func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> AVPlayerView {
-        let v = AVPlayerView(); v.controlsStyle = .none; v.videoGravity = .resizeAspect; v.showsFullScreenToggleButton = false
-        v.player = context.coordinator.player; context.coordinator.setPlan(plan); return v
+    func makeNSView(context: Context) -> AnimationView {
+        let v = AnimationView(frame: .zero)
+        context.coordinator.attach(v)
+        context.coordinator.setPlan(plan)
+        return v
     }
-    func updateNSView(_ v: AVPlayerView, context: Context) { context.coordinator.setPlan(plan) }
-    static func dismantleNSView(_ v: AVPlayerView, coordinator: Coordinator) { coordinator.close() }
+    func updateNSView(_ v: AnimationView, context: Context) { context.coordinator.setPlan(plan) }
+    static func dismantleNSView(_ v: AnimationView, coordinator: Coordinator) { coordinator.close() }
 }
 
 @MainActor struct ContentView: View {
