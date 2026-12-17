@@ -71,6 +71,11 @@ struct TurnTimings {
     var contextLabel: String?
     var promptCharacters: Int?
     var firstVoiceCacheHit: Bool?
+    var openingAudioDuration: Double?
+    var startupBuffer: Double? {
+        guard let ready = firstWavReady, let speech = firstSpeech else { return nil }
+        return max(0, speech - ready)
+    }
     var stopped = false
 
     var firstChunkDelay: Double? {
@@ -163,8 +168,15 @@ struct TurnTimings {
     private var speechTask: Task<Void, Never>?
     private var renderTask: Task<Void, Never>?
     private var readyAudio: [(file: URL, player: AVAudioPlayer)] = []
-    private var firstChunkSent = false
-    private var queuedChunkCount = 0
+    private var playbackGateTask: Task<Void, Never>?
+    private var bufferingStartedAt: Double?
+    private var renderStartedAt: Double?
+    private var renderWordCount = 0
+    private var generatedWords = 0
+    private var queuedSentences = 0
+    private var queuedSentenceWords = 0
+    // Conservative initial estimate, refined from uncached synthesis measurements.
+    private var synthesisSecondsPerWord = 0.23
     private var speechGapTask: Task<Void, Never>?
     private var speechBusy: Bool { speechTask != nil || renderTask != nil || !readyAudio.isEmpty || !pendingSpeech.isEmpty }
     private var audioPlayer: AVAudioPlayer?
@@ -330,12 +342,14 @@ struct TurnTimings {
         draft = ""; messages.append(Message(role: "user", content: prompt)); save()
         let recent: [[String: String]] = singleTurn ? [["role": "user", "content": prompt]] : Array(messages.suffix(10)).map { ["role": $0.role, "content": String($0.content.prefix(1800))] }
         messages.append(Message(role: "assistant", content: "")); let index = messages.count - 1
-        active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; queuedChunkCount = 0; voiceError = nil; phase = "thinking"; status = "Thinking…"
+        active = true; generationDone = false; spokenBuffer = ""; voiceError = nil; phase = "thinking"; status = "Thinking…"
+        bufferingStartedAt = nil; renderStartedAt = nil; renderWordCount = 0
+        generatedWords = 0; queuedSentences = 0; queuedSentenceWords = 0
         let basePrompt = """
         You're Ulu, an amethyst crystal character and Mete's curious research companion in the Thinking Rocks digital laboratory. Speak naturally as Ulu: warm, direct, curious, never flowery or robotic. Answer first. For greetings and character questions, answer in-world: “I'm Ulu, your crystal companion!” or “Amethyst, a purple variety of quartz.” If directly asked whether the software is conscious, answer truthfully. Be accurate about science and cultures; distinguish evidence from speculation. Never invent facts or experiences.
         """
         let concisePrompt = " Usually 12–30 words; simple greetings 3–10. Open with a short, complete thought, then elaborate naturally. No filler."
-        let naturalSpeechPrompt = " Use brief, complete, speech-friendly sentences."
+        let naturalSpeechPrompt = " Use brief, complete sentences with natural punctuation. Avoid long, meandering sentences."
         let research = relevantResearch(to: prompt, recent: recent)
         let context = research.text.isEmpty ? "" : "\nRelevant research context:\n" + research.text
         let systemText = basePrompt + (concise ? concisePrompt : "") + (voice ? naturalSpeechPrompt : "") + context
@@ -372,9 +386,13 @@ struct TurnTimings {
                         messages[index].content = displayedReply; lastUIUpdate = Date()
                         if receivedFirstToken && timings.firstText == nil { timings.firstText = elapsed }
                     }
-                    if voice { spokenBuffer += token; flushSpeech(final: false) }
+                    if voice {
+                        generatedWords = wordCount(displayedReply)
+                        spokenBuffer += token; flushSpeech(final: false)
+                        if !readyAudio.isEmpty && speechTask == nil { startPlayback() }
+                    }
                     if voiceError == nil && audioPlayer?.isPlaying != true && phase != "speaking" {
-                        let nextStatus = speechBusy ? "Preparing voice…" : "Responding…"
+                        let nextStatus = playbackGateTask != nil ? "Buffering voice…" : (speechBusy ? "Preparing voice…" : "Responding…")
                         if status != nextStatus { status = nextStatus }
                     }
                 }
@@ -382,6 +400,7 @@ struct TurnTimings {
                 timings.textComplete = elapsed
                 timings.words = displayedReply.split(whereSeparator: { $0.isWhitespace }).count
                 if voice { flushSpeech(final: true) }; generationDone = true; save()
+                if voice && !readyAudio.isEmpty { startPlayback() }
                 if !speechBusy { finish() }
             } catch {
                 stopVoice(); generationDone = true; active = false; phase = "idle"
@@ -390,8 +409,8 @@ struct TurnTimings {
             }
         }
     }
-    // Prefer complete sentences or clauses. A substantial opening gives the local
-    // synthesizer time to prepare upcoming audio before playback catches up.
+    private func wordCount(_ text: String) -> Int { text.split(whereSeparator: { $0.isWhitespace }).count }
+
     // Identify complete spoken sentences, including punctuation before a
     // closing quote. Avoid decimal points, common abbreviations and ellipses.
     private func naturalSentenceEnds(_ text: String, final: Bool) -> [String.Index] {
@@ -410,136 +429,125 @@ struct TurnTimings {
             // Only the last mark of a punctuation cluster ends the sentence.
             if end < text.endIndex, ".!?".contains(text[end]) { return nil }
             while end < text.endIndex, "”’\"')]}".contains(text[end]) { end = text.index(after: end) }
-            if end == text.endIndex { return (final || mark == "!" || mark == "?") ? end : nil }
+            if end == text.endIndex { return final ? end : nil }
             return text[end].isWhitespace ? end : nil
         }
     }
 
-    private func flushNaturalSpeech(final: Bool) {
+    private func flushSpeech(final: Bool) {
         while !spokenBuffer.isEmpty {
             let buffer = spokenBuffer
-            let ends = naturalSentenceEnds(buffer, final: final)
-            var cut = ends.first
-            // A complete short opening is ready to speak, even if it is only a greeting.
-            // If no sentence has arrived, allow a substantial, punctuation-bounded
-            // opening clause without splitting words or forcing arbitrary fragments.
-            if !firstChunkSent && cut == nil {
-                cut = buffer.indices.first(where: { idx in
-                    guard ",;:".contains(buffer[idx]) else { return false }
-                    let next = buffer.index(after: idx)
-                    guard next < buffer.endIndex, buffer[next].isWhitespace else { return false }
-                    let words = buffer[..<idx].split(whereSeparator: { $0.isWhitespace }).count
-                    return words >= 4
-                }).map { buffer.index(after: $0) }
-            }
-            if cut == nil && final { cut = buffer.endIndex }
-            guard let end = cut else { return }
-            let part = String(buffer[..<end])
+            // Wait for a true sentence boundary, including the closing quote.
+            // At stream completion, speak any remaining unpunctuated final thought.
+            guard let end = naturalSentenceEnds(buffer, final: final).first ?? (final ? buffer.endIndex : nil) else { return }
+            let sentence = String(buffer[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
             spokenBuffer = String(buffer[end...])
-            if !part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                speak(part); firstChunkSent = true; queuedChunkCount += 1
-            }
+            if !sentence.isEmpty { speak(sentence) }
         }
     }
 
-    private func flushSpeech(final: Bool) {
-        if !fastVoiceStart { flushNaturalSpeech(final: final); return }
-        while !spokenBuffer.isEmpty {
-            let buffer = spokenBuffer
-            let boundaries = buffer.indices.filter { idx in
-                buffer[idx].isWhitespace && idx != buffer.startIndex && !buffer[buffer.index(before: idx)].isWhitespace
-            }
-            let sentences = buffer.indices.filter { idx in
-                let next = buffer.index(after: idx)
-                return ".!?\n".contains(buffer[idx]) && (next == buffer.endIndex ? final : buffer[next].isWhitespace)
-            }
-            // The six-word opening was fast, but waiting for up to thirty
-            // further words left the first WAV without a ready successor.
-            // Prepare the first follow-up especially early, then allow
-            // slightly longer clauses as buffering catches up.
-            let softLimit = fastVoiceStart
-                ? (queuedChunkCount == 0 ? 4 : (queuedChunkCount == 1 ? 5 : 8))
-                : (firstChunkSent ? 20 : 8)
-            let hardLimit = fastVoiceStart
-                ? (queuedChunkCount == 0 ? 6 : (queuedChunkCount == 1 ? 8 : 12))
-                : (firstChunkSent ? 30 : 12)
-            let sentenceMinimum = fastVoiceStart ? 3 : 5
-            let clauseMinimum = fastVoiceStart
-                ? (queuedChunkCount == 0 ? 3 : (queuedChunkCount == 1 ? 4 : 5))
-                : (firstChunkSent ? 9 : 6)
-            var cut: String.Index?
-            if let end = sentences.first(where: { end in firstChunkSent || final || boundaries.filter({ $0 < end }).count >= sentenceMinimum }), boundaries.filter({ $0 < end }).count < hardLimit {
-                cut = buffer.index(after: end)
-            } else if boundaries.count >= softLimit {
-                let maxIndex = boundaries[min(boundaries.count, hardLimit) - 1]
-                if let clause = buffer.indices.last(where: { idx in
-                    guard idx < maxIndex, ",;:".contains(buffer[idx]) else { return false }
-                    let next = buffer.index(after: idx)
-                    return next < buffer.endIndex && buffer[next].isWhitespace &&
-                        boundaries.filter({ $0 < idx }).count >= clauseMinimum
-                }) { cut = buffer.index(after: clause) }
-                else if boundaries.count >= hardLimit { cut = buffer.index(after: boundaries[hardLimit - 1]) }
-            }
-            if cut == nil && final { cut = buffer.endIndex }
-            guard let end = cut else { break }
-            let part = String(buffer[..<end])
-            spokenBuffer = String(buffer[end...])
-            if !part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                speak(part); firstChunkSent = true; queuedChunkCount += 1
-            }
-        }
-    }
     private func speak(_ text: String) {
         let clean = text.replacingOccurrences(of: "*", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, voiceError == nil else { return }
         if timings.firstChunkQueued == nil { timings.firstChunkQueued = elapsed }
+        queuedSentences += 1; queuedSentenceWords += wordCount(clean)
         pendingSpeech.append(clean)
         startRendering()
     }
-    // Rendering and playback are independent: synthesize upcoming audio while Michael speaks.
+    // Rendering and playback are independent: synthesize upcoming sentences while Ulu speaks.
     private func startRendering() {
         guard renderTask == nil, !pendingSpeech.isEmpty else { return }
         let session = voiceSession
         renderTask = Task {
             while !pendingSpeech.isEmpty && !Task.isCancelled && session == voiceSession {
-                var sentence = pendingSpeech.removeFirst()
-                // Do not undo the early follow-up by merging it into a large
-                // render. Keep normal-mode behavior available for comparison.
-                let renderedCount = timings.audioChunks ?? 0
-                let mergeLimit = fastVoiceStart
-                    ? (renderedCount == 0 ? 6 : (renderedCount == 1 ? 8 : 12))
-                    : 26
-                while let next = pendingSpeech.first,
-                      sentence.split(whereSeparator: { $0.isWhitespace }).count + next.split(whereSeparator: { $0.isWhitespace }).count <= mergeLimit {
-                    sentence += " " + pendingSpeech.removeFirst()
-                }
-                if timings.firstChunkWords == nil { timings.firstChunkWords = sentence.split(whereSeparator: { $0.isWhitespace }).count }
+                let sentence = pendingSpeech.removeFirst()
+                let words = max(1, wordCount(sentence))
+                if timings.firstChunkWords == nil { timings.firstChunkWords = words }
+                renderWordCount = words; renderStartedAt = elapsed
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent("ulu-voice-\(UUID().uuidString).wav")
                 do {
-                    if audioPlayer?.isPlaying != true && phase != "speaking" { status = "Preparing voice…" }
+                    if audioPlayer?.isPlaying != true && phase != "speaking" {
+                        status = playbackGateTask == nil ? "Preparing voice…" : "Buffering voice…"
+                    }
                     let cacheHit = try await voiceWorker.synthesize(sentence, voice: voiceID, to: file)
                     guard session == voiceSession, !Task.isCancelled else { try? FileManager.default.removeItem(at: file); return }
+                    let renderElapsed = max(0, elapsed - (renderStartedAt ?? elapsed))
+                    if !cacheHit {
+                        // Cached audio does not make future uncached sentences faster.
+                        let sample = min(0.65, max(0.10, renderElapsed / Double(words)))
+                        synthesisSecondsPerWord = 0.7 * synthesisSecondsPerWord + 0.3 * sample
+                    }
+                    renderStartedAt = nil; renderWordCount = 0
                     if timings.firstWavReady == nil { timings.firstWavReady = elapsed; timings.firstVoiceCacheHit = cacheHit }
                     timings.audioChunks = (timings.audioChunks ?? 0) + 1
                     // Prepare the next audio player while the previous clip is still playing.
                     let preparedPlayer = try AVAudioPlayer(contentsOf: file)
                     preparedPlayer.prepareToPlay()
+                    if timings.openingAudioDuration == nil { timings.openingAudioDuration = preparedPlayer.duration }
                     readyAudio.append((file: file, player: preparedPlayer))
                     startPlayback()
                 } catch {
                     try? FileManager.default.removeItem(at: file)
                     guard session == voiceSession, !Task.isCancelled else { return }
+                    renderStartedAt = nil; renderWordCount = 0
                     voiceError = voiceName + ": " + error.localizedDescription; pendingSpeech.removeAll(); status = voiceError!; break
                 }
             }
             guard session == voiceSession else { return }
             renderTask = nil
+            if !readyAudio.isEmpty { startPlayback() }
             settleSpeech()
         }
     }
+    private func estimateSynthesis(words: Int) -> Double {
+        max(0.7, 0.30 + Double(max(1, words)) * synthesisSecondsPerWord)
+    }
+
+    // Predict the next decoded audio from an in-flight render, a queued sentence,
+    // or the incomplete streaming text. Estimates deliberately exclude cache hits.
+    private func estimatedNextAudioTime() -> Double? {
+        guard voiceError == nil else { return nil }
+        if let began = renderStartedAt {
+            return max(0.40, estimateSynthesis(words: renderWordCount) - max(0, elapsed - began))
+        }
+        if let next = pendingSpeech.first { return estimateSynthesis(words: wordCount(next)) }
+        if generationDone { return nil }
+        let partial = wordCount(spokenBuffer)
+        let average = queuedSentences == 0 ? 9 : Double(queuedSentenceWords) / Double(queuedSentences)
+        let expected = max(partial + 2, max(9, Int(average.rounded(.up))))
+        let observed = max(0.5, elapsed - (timings.firstText ?? elapsed))
+        let wordsPerSecond = min(6.0, max(1.5, Double(generatedWords) / observed))
+        let textRemaining = max(0.35, Double(expected - partial) / wordsPerSecond)
+        return textRemaining + estimateSynthesis(words: expected)
+    }
+
     private func startPlayback() {
         guard speechTask == nil, !readyAudio.isEmpty else { return }
         let session = voiceSession
+        // Immediate mode is an A/B comparison, not a return to fragment synthesis.
+        // After an actual underrun, resume at the next complete sentence promptly.
+        if !fastVoiceStart && timings.firstSpeech == nil, let next = estimatedNextAudioTime() {
+            let coverage = readyAudio.reduce(0.0) { $0 + $1.player.duration }
+            let now = elapsed
+            if bufferingStartedAt == nil { bufferingStartedAt = now }
+            let waiting = max(0, now - (bufferingStartedAt ?? now))
+            // Add a small safety margin. Limit initial extra wait to four seconds
+            // so an unexpectedly stalled model cannot indefinitely hide ready speech.
+            if coverage < next + 0.45 && waiting < 4.0 {
+                status = "Buffering voice…"
+                if playbackGateTask == nil {
+                    playbackGateTask = Task {
+                        try? await Task.sleep(nanoseconds: 100_000_000)
+                        guard !Task.isCancelled, session == voiceSession else { return }
+                        playbackGateTask = nil
+                        startPlayback()
+                    }
+                }
+                return
+            }
+        }
+        playbackGateTask?.cancel(); playbackGateTask = nil
+        bufferingStartedAt = nil
         speechTask = Task {
             while !readyAudio.isEmpty && !Task.isCancelled && session == voiceSession {
                 let clip = readyAudio.removeFirst()
@@ -591,13 +599,16 @@ struct TurnTimings {
         }
     }
     private func stopVoice() {
-        voiceSession = UUID(); speechGapTask?.cancel(); speechGapTask = nil; speechTask?.cancel(); speechTask = nil; renderTask?.cancel(); renderTask = nil
+        voiceSession = UUID(); playbackGateTask?.cancel(); playbackGateTask = nil; bufferingStartedAt = nil
+        renderStartedAt = nil; renderWordCount = 0
+        speechGapTask?.cancel(); speechGapTask = nil; speechTask?.cancel(); speechTask = nil; renderTask?.cancel(); renderTask = nil
         audioPlayer?.stop(); audioPlayer = nil
         for clip in readyAudio { clip.player.stop(); try? FileManager.default.removeItem(at: clip.file) }
         readyAudio.removeAll(); pendingSpeech.removeAll(); spokenBuffer = ""
     }
     private func finish() {
         if voice, voiceError == nil, !timings.stopped { timings.speechComplete = lastAudioFinishedAt }
+        playbackGateTask?.cancel(); playbackGateTask = nil; bufferingStartedAt = nil
         speechGapTask?.cancel(); speechGapTask = nil; active = false; phase = "idle"
         status = voiceError ?? (timings.stopped ? "Stopped" : "Ready")
     }
@@ -826,7 +837,7 @@ struct LatencyPanel: View {
             HStack {
                 Text("Response timing").font(.system(size: 16, weight: .semibold))
                 Spacer()
-                if let count = timing.audioChunks { Text("\(count) audio chunks").font(.caption).foregroundColor(.secondary) }
+                if let count = timing.audioChunks { Text("\(count) audio segments").font(.caption).foregroundColor(.secondary) }
                 if let words = timing.firstChunkWords { Text("First audio: \(words) words").font(.caption).foregroundColor(.secondary) }
                 if let words = timing.words { Text("\(words) words").font(.caption).foregroundColor(.secondary) }
                 if timing.stopped { Text("Stopped").font(.caption).foregroundColor(.secondary) }
@@ -847,6 +858,9 @@ struct LatencyPanel: View {
             Text("First text, text finished, first speech and speech finished are measured from Send or Finish speaking. Model and synthesis times isolate their own stages; text to voice chunk measures how long the speech buffer waits after the first text.")
                 .font(.caption).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            if let duration = timing.openingAudioDuration {
+                Text(String(format: "Opening sentence: %.2f s of audio", duration) + (timing.startupBuffer.map { String(format: " · Startup buffer: %.2f s", $0) } ?? "")).font(.caption).foregroundColor(.secondary)
+            }
             if let context = timing.contextLabel, let characters = timing.promptCharacters {
                 Text("Context: \(context) · \(characters) system characters" + (timing.firstVoiceCacheHit.map { $0 ? " · First voice: cached" : " · First voice: generated" } ?? "")).font(.caption).foregroundColor(.secondary)
             }
@@ -864,7 +878,7 @@ struct LatencyPanel: View {
         VStack(spacing: 0) {
             HStack {
                 Text("Ulu").font(.system(size: 24, weight: .semibold))
-                Text("Latency test").foregroundColor(.secondary)
+                Text("0.6.9 · Latency test").foregroundColor(.secondary)
                 Spacer()
                 Button(ulu.animationEnabled ? "Video: On" : "Video: Off") { ulu.toggleAnimation() }
                     .disabled(ulu.active || ulu.recording)
@@ -910,7 +924,7 @@ struct LatencyPanel: View {
                 }
             }
             Divider().opacity(0.35)
-            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).font(.system(size: 18)).controlSize(.large).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Sound", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Toggle("Fast start", isOn: $ulu.fastVoiceStart).toggleStyle(.switch).disabled(!ulu.voice || ulu.active || ulu.recording); if ulu.voice && !ulu.fastVoiceStart { Text("Natural phrasing").font(.caption).foregroundColor(.secondary) }; Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
+            VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).font(.system(size: 18)).controlSize(.large).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Sound", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Toggle("Immediate", isOn: $ulu.fastVoiceStart).toggleStyle(.switch).disabled(!ulu.voice || ulu.active || ulu.recording); if ulu.voice && !ulu.fastVoiceStart { Text("Adaptive buffer").font(.caption).foregroundColor(.secondary) }; Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
         }.frame(minWidth: 740, idealWidth: 900, minHeight: ulu.animationEnabled ? 900 : 520, idealHeight: ulu.animationEnabled ? 980 : 650).background(Color.black).preferredColorScheme(.dark)
             .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in if ulu.animationEnabled { ulu.idleTick() } }
     }
