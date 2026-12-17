@@ -60,7 +60,7 @@ for line in sys.stdin:
         if req.get('warm'):
             # Perform a tiny inference on startup as well as loading weights.
             with contextlib.redirect_stdout(sys.stderr):
-                kokoro.create('Hello.', voice='am_michael', speed=1.05, lang='en-us')
+                kokoro.create('Hello.', voice=req.get('voice', 'am_michael'), speed=1.05, lang='en-us')
             reply({'ok': True})
             continue
         with contextlib.redirect_stdout(sys.stderr):

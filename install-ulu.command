@@ -15,14 +15,15 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>net.thinkingrocks.ulu.local</string>
 <key>CFBundleName</key><string>Ulu</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>12</string>
-<key>CFBundleShortVersionString</key><string>0.6.6</string>
+<key>CFBundleVersion</key><string>13</string>
+<key>CFBundleShortVersionString</key><string>0.6.7</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSMicrophoneUsageDescription</key><string>Ulu uses the microphone to transcribe your speech locally.</string>
 </dict></plist>
 PLIST
 cp "$TMP/Ulu" "$APP/Contents/MacOS/Ulu"
 cp voice_worker.py "$APP/Contents/Resources/voice_worker.py"
+cp UluKnowledge.txt "$APP/Contents/Resources/UluKnowledge.txt"
 /usr/bin/codesign --force --sign - "$APP"
 open "$APP"
 echo "Installed: $APP"

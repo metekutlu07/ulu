@@ -41,7 +41,7 @@ final class VoiceWorker {
         if let message = result["error"] as? String { throw failure(message) }
         guard result["ok"] as? Bool == true else { throw failure("Kokoro failed") }
     }
-    func warm() { queue.async { try? self.request(["warm": "1"]) } }
+    func warm(voice: String) { queue.async { try? self.request(["warm": "1", "voice": voice]) } }
     func synthesize(_ text: String, voice: String, to url: URL) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async { do { try self.request(["text": text, "path": url.path, "voice": voice]); continuation.resume() } catch { continuation.resume(throwing: error) } }
@@ -89,13 +89,13 @@ struct TurnTimings {
     private var variationIndex = 0
     private var cachedVideos: [URL] = []
     @Published var status = "Ready"
-    // Start the benchmark with no AVPlayer, no video decoding and no speech synthesis.
+    // Restore saved animation preference; switch video off for isolated benchmarks.
     @Published var animationEnabled = false
     @Published var singleTurn = true
     @Published var concise = true
     @Published var fastVoiceStart = false
     @Published var voice = true {
-        didSet { if voice && !oldValue { voiceWorker.warm() } }
+        didSet { if voice && !oldValue { voiceWorker.warm(voice: voiceID) } }
     }
     @Published var timings = TurnTimings()
     private var turnStarted = ProcessInfo.processInfo.systemUptime
@@ -104,6 +104,14 @@ struct TurnTimings {
     private var elapsed: Double { ProcessInfo.processInfo.systemUptime - turnStarted }
     // Voice selection is temporarily hidden. Keep the existing voice worker support.
     let voiceName = "Bella"
+    private var voiceID: String { voiceName == "Bella" ? "af_bella" : "am_michael" }
+    private lazy var projectKnowledge: String = {
+        guard let url = Bundle.main.url(forResource: "UluKnowledge", withExtension: "txt"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            return "Thinking Rocks examines the mineral infrastructure of AI, from Cherokee cosmology and quartz to silicon chips and data centers."
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }()
     @Published var folder: URL?
     @Published var active = false
     @Published var recording = false
@@ -113,7 +121,7 @@ struct TurnTimings {
     private let voiceWorker = VoiceWorker()
     private var speechTask: Task<Void, Never>?
     private var renderTask: Task<Void, Never>?
-    private var readyAudio: [URL] = []
+    private var readyAudio: [(file: URL, player: AVAudioPlayer)] = []
     private var firstChunkSent = false
     private var queuedChunkCount = 0
     private var speechGapTask: Task<Void, Never>?
@@ -129,16 +137,22 @@ struct TurnTimings {
     private var history: URL { dataDir.appendingPathComponent("benchmark-history.json") }
     override init() {
         super.init()
-        voiceWorker.warm()
+        voiceWorker.warm(voice: voiceID)
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: history), let saved = try? JSONDecoder().decode([Message].self, from: data) { messages = saved }
-        if let path = UserDefaults.standard.string(forKey: "animationFolder") { folder = URL(fileURLWithPath: path) }
+        if let path = UserDefaults.standard.string(forKey: "animationFolder") {
+            folder = URL(fileURLWithPath: path)
+            refreshVideos()
+            animationEnabled = !cachedVideos.isEmpty && (UserDefaults.standard.object(forKey: "animationEnabled") as? Bool ?? true)
+            if animationEnabled { greet() }
+        }
     }
     func save() { if let data = try? JSONEncoder().encode(messages) { try? data.write(to: history, options: .atomic) } }
     func clear() { guard !active && !recording else { return }; messages = []; timings = TurnTimings(); save(); status = "New conversation" }
     func toggleAnimation() {
         guard !active && !recording else { return }
         animationEnabled.toggle()
+        UserDefaults.standard.set(animationEnabled, forKey: "animationEnabled")
         if animationEnabled { refreshVideos(); greet() }
         else { idleVariation = nil }
     }
@@ -251,10 +265,12 @@ struct TurnTimings {
         let recent: [[String: String]] = singleTurn ? [["role": "user", "content": prompt]] : Array(messages.suffix(10)).map { ["role": $0.role, "content": String($0.content.prefix(1800))] }
         messages.append(Message(role: "assistant", content: "")); let index = messages.count - 1
         active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; queuedChunkCount = 0; voiceError = nil; phase = "thinking"; status = "Thinking…"
-        let basePrompt = "You are Ulu, Mete Kutlu's research assistant. Answer the actual question directly, in clear, natural conversational English. Lead with the answer, then give relevant facts or reasoning. Be precise, analytical, grounded and concise; usually two or three sentences unless more detail is requested. Explain concepts plainly without adopting a poetic or philosophical persona. Do not use metaphors, lyrical language, anthropomorphism, cosmic speculation or decorative introductions unless explicitly requested. Do not force geology, crystals or Thinking Rocks into unrelated topics. Do not imitate poetic wording in previous replies. Distinguish facts from hypotheses, admit uncertainty, and never invent sources, facts or access to tools. Use ordinary speech-friendly prose rather than markdown when possible."
-        let concisePrompt = " For this conversation use short spoken replies: normally 12 to 30 words, one or two short sentences. For greetings or simple social questions, 3 to 10 words is enough. Give the answer immediately; avoid generic offers to help, repeated caveats, restating the question, self-introductions and filler. Sound like a natural, thoughtful research companion, not a customer-service chatbot. If asked something complex, state the key point first and add one essential qualification. Do not claim emotions or experiences you do not have."
-        let naturalSpeechPrompt = " For spoken delivery, prefer short self-contained sentences, with ordinary sentence-ending punctuation and natural syntax. Avoid long run-on sentences or list fragments. Do not divide a single idea into unnatural isolated phrases."
-        let system = ["role": "system", "content": basePrompt + (concise ? concisePrompt : "") + (voice && !fastVoiceStart ? naturalSpeechPrompt : "")]
+        let basePrompt = """
+        You are Ulu, an original crystal character and Mete Kutlu's curious research companion in the digital laboratory of Thinking Rocks. Speak naturally in the first person as Ulu: warm, direct, intelligent, playful when appropriate, scientifically rigorous. Answer the actual question first. Treat your crystal identity as the project's fictional embodiment, not a claim of literal consciousness or a physical location. Don't volunteer generic AI disclaimers or repeatedly describe yourself as an assistant. If asked how you are, respond conversationally. If asked where you are, say the digital laboratory of Thinking Rocks. If asked who you are, introduce yourself as Ulu, a curious crystal and research companion. Take the project concept of AI's mineral body seriously: it refers to the material infrastructure of computation, not a literal organism. Distinguish documented science and cultural history from artistic interpretations. Do not invent facts, sources, fieldwork, access or Cherokee traditions. Do not force geology into unrelated questions. Avoid ornate metaphors, lecture-like lists and repetitive offers of help. Prefer clear spoken prose.
+        """
+        let concisePrompt = " Usually reply in 12 to 30 words. Greetings and simple questions can be 3 to 10 words. Give a direct first sentence, ideally 3 to 8 words when natural, then one short explanatory sentence. Never add filler merely to reach a word count."
+        let naturalSpeechPrompt = " Start with a brief complete thought, then elaborate naturally. Prefer short sentences or meaningful clauses. Avoid abrupt fragments and long run-on sentences."
+        let system = ["role": "system", "content": basePrompt + "\nProject knowledge:\n" + projectKnowledge + (concise ? concisePrompt : "") + (voice ? naturalSpeechPrompt : "")]
         let maxTokens = concise ? 100 : 220
         task = Task {
             do {
@@ -323,7 +339,7 @@ struct TurnTimings {
             // Only the last mark of a punctuation cluster ends the sentence.
             if end < text.endIndex, ".!?".contains(text[end]) { return nil }
             while end < text.endIndex, "”’\"')]}".contains(text[end]) { end = text.index(after: end) }
-            if end == text.endIndex { return final ? end : nil }
+            if end == text.endIndex { return (final || mark == "!" || mark == "?") ? end : nil }
             return text[end].isWhitespace ? end : nil
         }
     }
@@ -333,12 +349,17 @@ struct TurnTimings {
             let buffer = spokenBuffer
             let ends = naturalSentenceEnds(buffer, final: final)
             var cut = ends.first
-            // An opening sentence of one to three words can sound isolated.
-            // If another complete sentence is available, speak them together.
-            if !firstChunkSent, let first = cut,
-               buffer[..<first].split(whereSeparator: { $0.isWhitespace }).count < 4 {
-                if ends.count > 1 { cut = ends[1] }
-                else { cut = final ? buffer.endIndex : nil }
+            // A complete short opening is ready to speak, even if it is only a greeting.
+            // If no sentence has arrived, allow a substantial, punctuation-bounded
+            // opening clause without splitting words or forcing arbitrary fragments.
+            if !firstChunkSent && cut == nil {
+                cut = buffer.indices.first(where: { idx in
+                    guard ",;:".contains(buffer[idx]) else { return false }
+                    let next = buffer.index(after: idx)
+                    guard next < buffer.endIndex, buffer[next].isWhitespace else { return false }
+                    let words = buffer[..<idx].split(whereSeparator: { $0.isWhitespace }).count
+                    return words >= 4
+                }).map { buffer.index(after: $0) }
             }
             if cut == nil && final { cut = buffer.endIndex }
             guard let end = cut else { return }
@@ -425,11 +446,14 @@ struct TurnTimings {
                 let file = FileManager.default.temporaryDirectory.appendingPathComponent("ulu-voice-\(UUID().uuidString).wav")
                 do {
                     if audioPlayer?.isPlaying != true && phase != "speaking" { status = "Preparing voice…" }
-                    try await voiceWorker.synthesize(sentence, voice: voiceName == "Bella" ? "af_bella" : "am_michael", to: file)
+                    try await voiceWorker.synthesize(sentence, voice: voiceID, to: file)
                     guard session == voiceSession, !Task.isCancelled else { try? FileManager.default.removeItem(at: file); return }
                     if timings.firstWavReady == nil { timings.firstWavReady = elapsed }
                     timings.audioChunks = (timings.audioChunks ?? 0) + 1
-                    readyAudio.append(file)
+                    // Prepare the next audio player while the previous clip is still playing.
+                    let preparedPlayer = try AVAudioPlayer(contentsOf: file)
+                    preparedPlayer.prepareToPlay()
+                    readyAudio.append((file: file, player: preparedPlayer))
                     startPlayback()
                 } catch {
                     try? FileManager.default.removeItem(at: file)
@@ -447,12 +471,12 @@ struct TurnTimings {
         let session = voiceSession
         speechTask = Task {
             while !readyAudio.isEmpty && !Task.isCancelled && session == voiceSession {
-                let file = readyAudio.removeFirst()
-                defer { try? FileManager.default.removeItem(at: file) }
+                let clip = readyAudio.removeFirst()
+                defer { try? FileManager.default.removeItem(at: clip.file) }
                 do {
-                    let player = try AVAudioPlayer(contentsOf: file)
-                    audioPlayer = player; player.prepareToPlay()
-                    guard player.play() else { throw NSError(domain: "Michael", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not play audio"]) }
+                    let player = clip.player
+                    audioPlayer = player
+                    guard player.play() else { throw NSError(domain: "Ulu voice", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not play audio"]) }
                     speechGapTask?.cancel(); speechGapTask = nil
                     if let ended = lastAudioFinishedAt {
                         let gap = max(0, elapsed - ended)
@@ -464,7 +488,7 @@ struct TurnTimings {
                         NSLog("Ulu latency: first audio %.2fs", elapsed)
                     }
                     phase = "speaking"; status = "Speaking · \(voiceName)"
-                    while player.isPlaying { try await Task.sleep(nanoseconds: 20_000_000) }
+                    while player.isPlaying { try await Task.sleep(nanoseconds: 10_000_000) }
                     audioPlayer = nil; lastAudioFinishedAt = elapsed
                 } catch {
                     guard session == voiceSession, !Task.isCancelled else { return }
@@ -483,10 +507,10 @@ struct TurnTimings {
         if !speechBusy && generationDone { finish() }
         else if audioPlayer?.isPlaying != true {
             // Do not flip the animation during normal gaps between audio files.
-            guard speechGapTask == nil else { return }
+            guard phase == "speaking", speechGapTask == nil else { return }
             let session = voiceSession
             speechGapTask = Task {
-                try? await Task.sleep(nanoseconds: 650_000_000)
+                try? await Task.sleep(nanoseconds: 850_000_000)
                 guard !Task.isCancelled, session == voiceSession else { return }
                 speechGapTask = nil
                 guard audioPlayer?.isPlaying != true, active else { return }
@@ -498,7 +522,7 @@ struct TurnTimings {
     private func stopVoice() {
         voiceSession = UUID(); speechGapTask?.cancel(); speechGapTask = nil; speechTask?.cancel(); speechTask = nil; renderTask?.cancel(); renderTask = nil
         audioPlayer?.stop(); audioPlayer = nil
-        for file in readyAudio { try? FileManager.default.removeItem(at: file) }
+        for clip in readyAudio { clip.player.stop(); try? FileManager.default.removeItem(at: clip.file) }
         readyAudio.removeAll(); pendingSpeech.removeAll(); spokenBuffer = ""
     }
     private func finish() {
