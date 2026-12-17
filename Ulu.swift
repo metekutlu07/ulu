@@ -144,7 +144,8 @@ struct TurnTimings {
         let source = q + " " + prior.lowercased()
         let words = Set(source.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init))
         let topics: [(String, [String], [String])] = [
-            ("Materials", ["quartz", "silicon", "silica", "semiconductor", "semiconductors", "microchip", "microchips", "chip", "chips", "crucible", "crucibles", "minerals", "mineral", "geology", "geological", "mineralogy", "amethyst", "copper", "computation", "hardware"], ["spruce pine", "data center", "data centre", "mineral body"]),
+            ("Materials", ["quartz", "silicon", "silica", "semiconductor", "semiconductors", "microchip", "microchips", "chip", "chips", "crucible", "crucibles", "minerals", "mineral", "geology", "geological", "mineralogy", "amethyst", "copper", "hardware", "photolithography", "wafer", "wafers", "transistor", "transistors"], ["spruce pine", "data center", "data centre", "mineral body"]),
+            ("Cosmology", ["cosmology", "cosmological", "astronomy", "astronomical", "astrolabe", "astrolabes", "heavens", "calendar", "calendars"], ["celestial patterns", "history of computation", "origin of computation", "origins of computation", "computation begin", "computation began", "origins of computing", "ancient computation"]),
             ("Cherokee", ["cherokee", "ulunsuti", "appalachian", "appalachia", "indigenous"], ["native american", "crystal myth"]),
             ("Project", ["albertine", "residency", "atlanta", "asheville", "mete", "kutlu"], ["thinking rocks", "research project", "north carolina", "project about"]),
             ("Jade Atlas", ["hongshan", "jade", "dalian", "nephrite", "niuheliang"], ["jade atlas"])
@@ -346,10 +347,10 @@ struct TurnTimings {
         bufferingStartedAt = nil; renderStartedAt = nil; renderWordCount = 0
         generatedWords = 0; queuedSentences = 0; queuedSentenceWords = 0
         let basePrompt = """
-        You're Ulu, an amethyst crystal character and Mete's curious research companion in the Thinking Rocks digital laboratory. Speak naturally as Ulu: warm, direct, curious, never flowery or robotic. Answer first. For greetings and character questions, answer in-world: “I'm Ulu, your crystal companion!” or “Amethyst, a purple variety of quartz.” If directly asked whether the software is conscious, answer truthfully. Be accurate about science and cultures; distinguish evidence from speculation. Never invent facts or experiences.
+        You're Ulu, Mete's curious amethyst crystal companion in the Thinking Rocks digital laboratory. Be warm, clear, direct and conversational, not flowery or robotic. Stay in character, but answer honestly about consciousness and physical reality when asked. Answer the actual question; don't introduce yourself repeatedly. For research, distinguish evidence, interpretation and open questions. Explore competing explanations rather than dismissing complex hypotheses. Never invent facts or experiences.
         """
-        let concisePrompt = " Usually 12–30 words; simple greetings 3–10. Open with a short, complete thought, then elaborate naturally. No filler."
-        let naturalSpeechPrompt = " Use brief, complete sentences with natural punctuation. Avoid long, meandering sentences."
+        let concisePrompt = " Usually 12–30 words; allow more for nuanced questions. Simple greetings can be shorter. No filler."
+        let naturalSpeechPrompt = " Start with a substantive complete sentence, ideally 6–10 words. Avoid standalone acknowledgments, fragments, and long openings. Then use natural complete sentences."
         let research = relevantResearch(to: prompt, recent: recent)
         let context = research.text.isEmpty ? "" : "\nRelevant research context:\n" + research.text
         let systemText = basePrompt + (concise ? concisePrompt : "") + (voice ? naturalSpeechPrompt : "") + context
@@ -878,7 +879,7 @@ struct LatencyPanel: View {
         VStack(spacing: 0) {
             HStack {
                 Text("Ulu").font(.system(size: 24, weight: .semibold))
-                Text("0.6.9 · Latency test").foregroundColor(.secondary)
+                Text("0.6.10 · Latency test").foregroundColor(.secondary)
                 Spacer()
                 Button(ulu.animationEnabled ? "Video: On" : "Video: Off") { ulu.toggleAnimation() }
                     .disabled(ulu.active || ulu.recording)
@@ -895,7 +896,7 @@ struct LatencyPanel: View {
                     Color.black
                     if let plan = ulu.animationPlan() { LoopVideo(plan: plan) }
                     else { Button("Choose Ulu's animations") { ulu.selectFolder() }.buttonStyle(.plain).foregroundColor(lavender) }
-                }.frame(height: 400)
+                }.frame(height: 340)
                 if let notice = ulu.animationNotice { Text(notice).font(.caption).foregroundColor(.secondary) }
             }
             LatencyPanel(timing: ulu.timings, withVoice: ulu.voice)
@@ -922,10 +923,10 @@ struct LatencyPanel: View {
                 .onChange(of: ulu.messages.last?.content ?? "") { _ in
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
-            }
+            }.frame(minHeight: 140)
             Divider().opacity(0.35)
             VStack(alignment: .leading, spacing: 10) { TextField("Talk to Ulu…", text: $ulu.draft).font(.system(size: 18)).controlSize(.large).textFieldStyle(.roundedBorder).onSubmit { ulu.send() }; HStack { Button { if ulu.recording { ulu.stopRecording() } else { ulu.startRecording() } } label: { Label(ulu.recording ? "Finish speaking" : "Speak", systemImage: ulu.recording ? "stop.fill" : "mic") }.disabled(ulu.active); Toggle("Sound", isOn: $ulu.voice).toggleStyle(.switch).disabled(ulu.active || ulu.recording); Toggle("Immediate", isOn: $ulu.fastVoiceStart).toggleStyle(.switch).disabled(!ulu.voice || ulu.active || ulu.recording); if ulu.voice && !ulu.fastVoiceStart { Text("Adaptive buffer").font(.caption).foregroundColor(.secondary) }; Spacer(); if ulu.active { Button("Stop") { ulu.stop() }.disabled(ulu.status == "Transcribing locally…" || ulu.status == "Stopping…") } else { Button("Send") { ulu.send() }.keyboardShortcut(.return, modifiers: [.command]).disabled(ulu.recording || ulu.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) } } }.padding(20)
-        }.frame(minWidth: 740, idealWidth: 900, minHeight: ulu.animationEnabled ? 900 : 520, idealHeight: ulu.animationEnabled ? 980 : 650).background(Color.black).preferredColorScheme(.dark)
+        }.frame(minWidth: 740, idealWidth: 900, minHeight: ulu.animationEnabled ? 840 : 520, idealHeight: ulu.animationEnabled ? 940 : 650).background(Color.black).preferredColorScheme(.dark)
             .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in if ulu.animationEnabled { ulu.idleTick() } }
     }
 }
