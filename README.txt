@@ -1,3 +1,7 @@
+Ulu 0.6.3 - fast first audio test
+
+Fast start is ON by default. It submits the first completed short phrase or up to six completed words to Kokoro instead of waiting for up to twelve. Subsequent speech chunks use the same buffering as 0.6.2. Turn Fast start OFF to restore the prior thresholds. The timing panel shows the number of words in the first synthesized audio chunk. Compare identical prompts, voice, Concise and Single turn settings with video OFF. Watch First speech, First voice synthesis, Text to voice chunk and Longest audio gap. Earlier short chunks may hurt prosody or reintroduce underruns; do not assume speed improves before testing. No model or prompt changes from 0.6.2.
+
 Ulu 0.6.2 - concise response A/B test
 
 Concise is ON by default: 12-30 words for most replies, 3-10 for greetings, maximum 100 generated tokens. Turn Concise OFF to restore the previous prompt and 220-token limit. The models, voice and speech chunking/pipeline are unchanged. Video starts off. Compare the same spoken question and voice with Concise ON and OFF, keeping Single turn enabled. New metric "Text to voice chunk" measures time from first text to first chunk submitted to the speech queue (first voice synthesis measures queue/worker preparation until first WAV is ready). A lower total response time does not necessarily mean lower first-speech latency. Previous benchmark notes below.
