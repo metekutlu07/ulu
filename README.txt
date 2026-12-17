@@ -1,3 +1,7 @@
+Ulu 0.6.2 - concise response A/B test
+
+Concise is ON by default: 12-30 words for most replies, 3-10 for greetings, maximum 100 generated tokens. Turn Concise OFF to restore the previous prompt and 220-token limit. The models, voice and speech chunking/pipeline are unchanged. Video starts off. Compare the same spoken question and voice with Concise ON and OFF, keeping Single turn enabled. New metric "Text to voice chunk" measures time from first text to first chunk submitted to the speech queue (first voice synthesis measures queue/worker preparation until first WAV is ready). A lower total response time does not necessarily mean lower first-speech latency. Previous benchmark notes below.
+
 Ulu 0.6.1 - latency test
 
 The app starts with video OFF, voice OFF and Single turn ON. In this mode no AVPlayer is instantiated and the Kokoro process does not start until voice is enabled. Single turn sends only the current question and the existing system prompt (same 220-token maximum), to make repeated tests comparable. Benchmark conversations are saved separately in benchmark-history.json, leaving the previous history.json intact.
