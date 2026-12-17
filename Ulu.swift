@@ -60,6 +60,7 @@ struct TurnTimings {
     var firstWavReady: Double?
     var longestAudioGap: Double?
     var firstChunkWords: Int?
+    var audioChunks: Int?
     var words: Int?
     var stopped = false
 
@@ -114,6 +115,7 @@ struct TurnTimings {
     private var renderTask: Task<Void, Never>?
     private var readyAudio: [URL] = []
     private var firstChunkSent = false
+    private var queuedChunkCount = 0
     private var speechGapTask: Task<Void, Never>?
     private var speechBusy: Bool { speechTask != nil || renderTask != nil || !readyAudio.isEmpty || !pendingSpeech.isEmpty }
     private var audioPlayer: AVAudioPlayer?
@@ -248,7 +250,7 @@ struct TurnTimings {
         draft = ""; messages.append(Message(role: "user", content: prompt)); save()
         let recent: [[String: String]] = singleTurn ? [["role": "user", "content": prompt]] : Array(messages.suffix(10)).map { ["role": $0.role, "content": String($0.content.prefix(1800))] }
         messages.append(Message(role: "assistant", content: "")); let index = messages.count - 1
-        active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; voiceError = nil; phase = "thinking"; status = "Thinking…"
+        active = true; generationDone = false; spokenBuffer = ""; firstChunkSent = false; queuedChunkCount = 0; voiceError = nil; phase = "thinking"; status = "Thinking…"
         let basePrompt = "You are Ulu, Mete Kutlu's research assistant. Answer the actual question directly, in clear, natural conversational English. Lead with the answer, then give relevant facts or reasoning. Be precise, analytical, grounded and concise; usually two or three sentences unless more detail is requested. Explain concepts plainly without adopting a poetic or philosophical persona. Do not use metaphors, lyrical language, anthropomorphism, cosmic speculation or decorative introductions unless explicitly requested. Do not force geology, crystals or Thinking Rocks into unrelated topics. Do not imitate poetic wording in previous replies. Distinguish facts from hypotheses, admit uncertainty, and never invent sources, facts or access to tools. Use ordinary speech-friendly prose rather than markdown when possible."
         let concisePrompt = " For this conversation use short spoken replies: normally 12 to 30 words, one or two short sentences. For greetings or simple social questions, 3 to 10 words is enough. Give the answer immediately; avoid generic offers to help, repeated caveats, restating the question, self-introductions and filler. Sound like a natural, thoughtful research companion, not a customer-service chatbot. If asked something complex, state the key point first and add one essential qualification. Do not claim emotions or experiences you do not have."
         let system = ["role": "system", "content": basePrompt + (concise ? concisePrompt : "")]
@@ -312,12 +314,20 @@ struct TurnTimings {
                 let next = buffer.index(after: idx)
                 return ".!?\n".contains(buffer[idx]) && (next == buffer.endIndex ? final : buffer[next].isWhitespace)
             }
-            // Test earlier first-phrase synthesis only; subsequent chunks
-            // keep the proven buffering thresholds to preserve continuity.
-            let softLimit = firstChunkSent ? 20 : (fastVoiceStart ? 4 : 8)
-            let hardLimit = firstChunkSent ? 30 : (fastVoiceStart ? 6 : 12)
+            // The six-word opening was fast, but waiting for up to thirty
+            // further words left the first WAV without a ready successor.
+            // Prepare the first follow-up especially early, then allow
+            // slightly longer clauses as buffering catches up.
+            let softLimit = fastVoiceStart
+                ? (queuedChunkCount == 0 ? 4 : (queuedChunkCount == 1 ? 5 : 8))
+                : (firstChunkSent ? 20 : 8)
+            let hardLimit = fastVoiceStart
+                ? (queuedChunkCount == 0 ? 6 : (queuedChunkCount == 1 ? 8 : 12))
+                : (firstChunkSent ? 30 : 12)
             let sentenceMinimum = fastVoiceStart ? 3 : 5
-            let clauseMinimum = firstChunkSent ? 9 : (fastVoiceStart ? 3 : 6)
+            let clauseMinimum = fastVoiceStart
+                ? (queuedChunkCount == 0 ? 3 : (queuedChunkCount == 1 ? 4 : 5))
+                : (firstChunkSent ? 9 : 6)
             var cut: String.Index?
             if let end = sentences.first(where: { end in firstChunkSent || final || boundaries.filter({ $0 < end }).count >= sentenceMinimum }), boundaries.filter({ $0 < end }).count < hardLimit {
                 cut = buffer.index(after: end)
@@ -336,7 +346,7 @@ struct TurnTimings {
             let part = String(buffer[..<end])
             spokenBuffer = String(buffer[end...])
             if !part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                speak(part); firstChunkSent = true
+                speak(part); firstChunkSent = true; queuedChunkCount += 1
             }
         }
     }
@@ -354,10 +364,14 @@ struct TurnTimings {
         renderTask = Task {
             while !pendingSpeech.isEmpty && !Task.isCancelled && session == voiceSession {
                 var sentence = pendingSpeech.removeFirst()
-                // Combine already available short fragments, but keep playback
-                // pipelined rather than waiting for the entire answer.
+                // Do not undo the early follow-up by merging it into a large
+                // render. Keep normal-mode behavior available for comparison.
+                let renderedCount = timings.audioChunks ?? 0
+                let mergeLimit = fastVoiceStart
+                    ? (renderedCount == 0 ? 6 : (renderedCount == 1 ? 8 : 12))
+                    : 26
                 while let next = pendingSpeech.first,
-                      sentence.split(whereSeparator: { $0.isWhitespace }).count + next.split(whereSeparator: { $0.isWhitespace }).count <= 26 {
+                      sentence.split(whereSeparator: { $0.isWhitespace }).count + next.split(whereSeparator: { $0.isWhitespace }).count <= mergeLimit {
                     sentence += " " + pendingSpeech.removeFirst()
                 }
                 if timings.firstChunkWords == nil { timings.firstChunkWords = sentence.split(whereSeparator: { $0.isWhitespace }).count }
@@ -367,6 +381,7 @@ struct TurnTimings {
                     try await voiceWorker.synthesize(sentence, voice: voiceName == "Bella" ? "af_bella" : "am_michael", to: file)
                     guard session == voiceSession, !Task.isCancelled else { try? FileManager.default.removeItem(at: file); return }
                     if timings.firstWavReady == nil { timings.firstWavReady = elapsed }
+                    timings.audioChunks = (timings.audioChunks ?? 0) + 1
                     readyAudio.append(file)
                     startPlayback()
                 } catch {
@@ -669,6 +684,7 @@ struct LatencyPanel: View {
             HStack {
                 Text("Response timing").font(.system(size: 16, weight: .semibold))
                 Spacer()
+                if let count = timing.audioChunks { Text("\(count) audio chunks").font(.caption).foregroundColor(.secondary) }
                 if let words = timing.firstChunkWords { Text("First audio: \(words) words").font(.caption).foregroundColor(.secondary) }
                 if let words = timing.words { Text("\(words) words").font(.caption).foregroundColor(.secondary) }
                 if timing.stopped { Text("Stopped").font(.caption).foregroundColor(.secondary) }
